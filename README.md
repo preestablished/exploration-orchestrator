@@ -64,6 +64,9 @@ transport adapters replace `SyncAdapter` behind the same ports at M6.
 
 ## Validation
 
+The [loop detection amendment](docs/loop-detection.md) describes duplicate
+transition telemetry and shows how to analyze a fake-backed run.
+
 ```bash
 cargo test --workspace --all-features   # everything, incl. the gated wire tests
 cargo test -p orch-core --test purity_guard
