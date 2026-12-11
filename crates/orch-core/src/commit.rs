@@ -74,6 +74,17 @@ impl ScoredChild {
         self.goal = true;
         self
     }
+    /// Classifies a duplicate without changing visits or the cell mirror.
+    #[must_use]
+    pub fn duplicate_commit(self, seen: &SeenMap) -> Option<ChildCommit> {
+        (!self.prune && self.duplicate).then(|| {
+            ChildCommit::new(
+                CommitDisposition::Discard(DiscardReason::Duplicate),
+                None,
+                seen.get(self.payload.state_hash),
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,19 +324,14 @@ fn commit_child(
         };
     }
 
-    if child.duplicate {
+    if let Some(commit) = child.duplicate_commit(&state.seen) {
         state.cell_mirror.bump(child.payload.cell);
-        let route = state.seen.get(child.payload.state_hash);
-        if let Some(existing) = route {
+        if let Some(existing) = commit.duplicate_route {
             if existing != parent {
                 state.tree.increment_visits(existing)?;
             }
         }
-        return Ok(ChildCommit::new(
-            CommitDisposition::Discard(DiscardReason::Duplicate),
-            None,
-            route,
-        ));
+        return Ok(commit);
     }
 
     let worse_than_parent = child.payload.score.get() + rules.epsilon_keep < parent_score;

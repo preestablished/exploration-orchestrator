@@ -1586,6 +1586,20 @@ where
                 self.crash_check(CrashPoint::MidBatchCommit)?;
             }
             let result = &results[index];
+            if let Some(duplicate) = child.duplicate_commit(&self.commit_state.seen) {
+                if let Err(error) = self
+                    .record_duplicate(
+                        &mut transition,
+                        &done,
+                        job.job_idx,
+                        result.state_hash,
+                        duplicate.duplicate_route,
+                    )
+                    .await
+                {
+                    return Err(self.finish_failed_capture(error, committed_states).await);
+                }
+            }
             let child_commit = batch
                 .apply_child(&mut self.commit_state, child)
                 .map_err(commit_error)?;
@@ -1680,22 +1694,6 @@ where
                             PruneReason::Duplicate
                         }
                     };
-                    if child_commit.disposition
-                        == CommitDisposition::Discard(DiscardReason::Duplicate)
-                    {
-                        if let Err(error) = self
-                            .record_duplicate(
-                                &mut transition,
-                                &done,
-                                job.job_idx,
-                                result.state_hash,
-                                child_commit.duplicate_route,
-                            )
-                            .await
-                        {
-                            return Err(self.finish_failed_capture(error, committed_states).await);
-                        }
-                    }
                     if let Some(existing) = child_commit.duplicate_route {
                         self.update_node(NodeUpdate {
                             node_id: existing,
@@ -2018,8 +2016,6 @@ where
             }
 
             if duplicate {
-                discarded_count += 1;
-                self.discarded_dup += 1;
                 let route = self.commit_state.seen.get(hash);
                 if let Err(error) = self
                     .record_duplicate(&mut transition, &done, job.job_idx, hash, route)
@@ -2027,6 +2023,8 @@ where
                 {
                     return Err(self.finish_failed_capture(error, committed_states).await);
                 }
+                discarded_count += 1;
+                self.discarded_dup += 1;
                 self.commit_state.cell_mirror.bump(cell);
                 if let Some(existing) = route {
                     if existing != parent {
@@ -2315,6 +2313,9 @@ where
         result: &ScoreResult,
         status: NodeStatus,
     ) -> ClientResult<()> {
+        // Callers assign the child in memory before creating its row. Keep
+        // the prior checkpoint and WAL if the store cannot confirm that row.
+        let checkpoint_was_safe = std::mem::take(&mut self.final_checkpoint_safe);
         let capture = job.capture.as_ref().expect("scorable job has a capture");
         let mut attrs = OrchNodeAttrsV1::new(
             capture.machine_config_hash,
@@ -2390,10 +2391,9 @@ where
             }
             Ok(())
         });
-        if verified.is_err() {
-            self.final_checkpoint_safe = false;
-        }
-        verified
+        verified?;
+        self.final_checkpoint_safe = checkpoint_was_safe;
+        Ok(())
     }
 
     async fn update_node(&mut self, update: NodeUpdate) -> ClientResult<()> {

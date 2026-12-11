@@ -417,6 +417,7 @@ mod fault_store {
     #[derive(Clone, Copy)]
     pub enum Failure {
         BeforePut(usize),
+        ChildCreateUnavailable,
         ConflictingChildCreate { same_snapshot: bool },
         AfterPut { nth: usize, fail_confirmation: bool },
     }
@@ -459,6 +460,13 @@ mod fault_store {
 
     impl SnapshotStoreClient for FaultStore {
         fn create_node(&mut self, request: CreateNodeRequest) -> ClientResult<CreateNodeResponse> {
+            if !request.node_id.is_root() && matches!(self.failure, Failure::ChildCreateUnavailable)
+            {
+                return Err(ClientError::new(
+                    ClientErrorKind::Unavailable,
+                    "scripted child create outage",
+                ));
+            }
             if let Failure::ConflictingChildCreate { same_snapshot } = self.failure {
                 if !request.node_id.is_root() {
                     let mut conflicting = request.clone();
@@ -1159,6 +1167,15 @@ async fn failed_duplicate_capture_checkpoints_only_the_durable_child_prefix() {
         let input = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, None).unwrap();
         assert_eq!(input.nodes.len(), 1 + usize::from(child_persisted));
         assert_eq!(checkpoint.seen.len(), input.nodes.len());
+        assert_eq!(
+            checkpoint
+                .cell_mirror
+                .iter()
+                .map(|(_, count)| *count)
+                .sum::<u32>(),
+            1 + u32::from(child_persisted),
+            "an unconfirmed duplicate must not affect checkpoint selection state"
+        );
         assert!(checkpoint
             .seen
             .iter()
@@ -1175,14 +1192,28 @@ async fn failed_duplicate_capture_checkpoints_only_the_durable_child_prefix() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_conflicting_child_row_never_becomes_a_duplicate_endpoint() {
+async fn unverified_child_creates_retain_the_last_safe_checkpoint() {
     use fault_store::{Failure, FaultStore};
 
-    for same_snapshot in [false, true] {
+    for (failure, retained_child) in [
+        (
+            Failure::ConflictingChildCreate {
+                same_snapshot: false,
+            },
+            true,
+        ),
+        (
+            Failure::ConflictingChildCreate {
+                same_snapshot: true,
+            },
+            true,
+        ),
+        (Failure::ChildCreateUnavailable, false),
+    ] {
         let world = FakeWorld::new(GridWorld::three_room());
         let store = SyncAdapter::new(FaultStore::new(
             MetadataKey::transition_batch(EXPERIMENT_ID, 0),
-            Failure::ConflictingChildCreate { same_snapshot },
+            failure,
         ));
         let cfg = fixture_config(2, 1);
         let sink = SharedSink::default();
@@ -1211,15 +1242,27 @@ async fn a_conflicting_child_row_never_becomes_a_duplicate_endpoint() {
         .unwrap();
         let outcome = runner.run().await.unwrap();
         assert_eq!(outcome.state, ExperimentState::Failed);
-        assert!(outcome
-            .failure_reason
-            .unwrap()
-            .contains("stored identity differs for child 1"));
+        let reason = outcome.failure_reason.unwrap();
+        let expected = if retained_child {
+            "stored identity differs for child 1"
+        } else {
+            "scripted child create outage"
+        };
+        assert!(reason.contains(expected), "{reason}");
         assert!(projections(&sink).is_empty());
         let store = store.service();
         let store = store.lock().await;
         let input = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, Some(1)).unwrap();
-        assert_eq!(input.nodes[1].state_hash, StateHash::new([3; 32]));
+        assert_eq!(input.nodes.len(), 1 + usize::from(retained_child));
+        if retained_child {
+            assert_eq!(input.nodes[1].state_hash, StateHash::new([3; 32]));
+        }
+        assert!(store
+            .inner
+            .get_metadata(GetMetadataRequest {
+                key: MetadataKey::wal(EXPERIMENT_ID, 0),
+            })
+            .is_ok());
         assert_eq!(input.coverage.checkpoint_end_exclusive, 0);
         assert_eq!(input.coverage.missing_batches, [0]);
         assert!(input.observations.is_empty());
