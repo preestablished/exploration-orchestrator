@@ -15,13 +15,22 @@ use orch_clients::{
     observatory::{EventEnvelope, PayloadValue},
     snapshot_store::{GetMetadataRequest, GetNodeRequest, MetadataKey, SnapshotStoreClient},
 };
-use orch_core::types::{NodeId, OnGoal, PruneAction};
+use orch_core::types::{NodeId, OnGoal, PruneAction, StateHash};
 use orch_fakes::grid::GridWorld;
 use orch_sched::ports::SyncAdapter;
 use orch_server::experiment::{
     CrashPoint, CrashPolicy, ExperimentRunner, RunOutcome, RunnerConfig,
 };
+use orch_server::loop_analysis::{
+    analyze, load_graph, EdgeEvidence, GraphInput, GraphObservation, ObservationCounts, WitnessHop,
+};
 use support::{config_hash, runner_config, sources, FakeWorld, SharedSink, EXPERIMENT_ID};
+
+async fn graph(world: &FakeWorld, cfg: &RunnerConfig, bound: Option<u64>) -> GraphInput {
+    let store = world.store.service();
+    let store = store.lock().await;
+    load_graph(&*store, &cfg.experiment_id, &cfg.config_hash, bound).unwrap()
+}
 
 fn fixture_config(k: u32, batches: u64) -> RunnerConfig {
     let mut cfg = runner_config(0x5EED);
@@ -122,9 +131,10 @@ fn assert_projection(
 async fn matched_self_loop_projects_before_legacy_prune() {
     let world = FakeWorld::new(GridWorld::three_room());
     let sink = SharedSink::default();
+    let cfg = fixture_config(1, 1);
     let outcome = run_fixture(
         &world,
-        fixture_config(1, 1),
+        cfg.clone(),
         &[
             ("0", Verdict::keep(1, 0.0)),
             ("b0-j0", Verdict::duplicate(1)),
@@ -140,6 +150,22 @@ async fn matched_self_loop_projects_before_legacy_prune() {
     let events = projections(&sink);
     assert_eq!(events.len(), 1);
     assert_projection(&events[0], EXPERIMENT_ID, 0, 0, 0, Some(0), 1);
+    let graph = graph(&world, &cfg, None).await;
+    assert_eq!(
+        graph.observations,
+        [GraphObservation {
+            batch_seq: 0,
+            job_idx: 0,
+            parent: NodeId::ROOT,
+            matched: Some(NodeId::ROOT),
+            state_hash: StateHash::new([1; 32]),
+            saw_unresolved: false,
+        }]
+    );
+    let report = analyze(&graph);
+    assert_eq!(report.cyclic_sccs[0].members, [StateHash::new([1; 32])]);
+    assert_eq!(report.attractor_candidates, report.cyclic_sccs);
+
     let sink = sink.0.lock().unwrap();
     let expected = sink
         .events()
@@ -159,7 +185,7 @@ async fn prune_drop_is_distinct_from_unresolved_sibling_duplicate() {
     cfg.config_hash = config_hash(&cfg.config);
     let outcome = run_fixture(
         &world,
-        cfg,
+        cfg.clone(),
         &[
             ("0", Verdict::keep(1, 0.0)),
             (
@@ -181,6 +207,21 @@ async fn prune_drop_is_distinct_from_unresolved_sibling_duplicate() {
     let events = projections(&sink);
     assert_eq!(events.len(), 1);
     assert_projection(&events[0], EXPERIMENT_ID, 0, 1, 0, None, 2);
+    let graph = graph(&world, &cfg, None).await;
+    assert_eq!(
+        graph.observations,
+        [GraphObservation {
+            batch_seq: 0,
+            job_idx: 1,
+            parent: NodeId::ROOT,
+            matched: None,
+            state_hash: StateHash::new([2; 32]),
+            saw_unresolved: true,
+        }]
+    );
+    let report = analyze(&graph);
+    assert_eq!(report.counts.currently_unresolved_keys, 1);
+    assert!(report.terminal_sccs[0].has_unresolved_outgoing);
 }
 
 struct CrashOnce {
@@ -601,13 +642,39 @@ async fn crashed_batch_reprojects_using_new_envelope_attribution() {
         assert_eq!(observed.len(), 1);
         assert_projection(&observed[0], EXPERIMENT_ID, 0, 0, 0, Some(0), 1);
 
+        let prefix = graph(&world, &cfg, None).await;
+        assert_eq!(prefix.coverage.checkpoint_end_exclusive, 0);
+        assert!(prefix.observations.is_empty());
+        let tail = graph(&world, &cfg, Some(1)).await;
+        assert_eq!(tail.observations.len(), 1);
+        match point {
+            CrashPoint::MidBatchCommit => assert_eq!(tail.coverage.unsealed_batches, [0]),
+            _ => assert_eq!(tail.coverage.sealed_batch_count, 1),
+        }
         world.hypervisor.service().lock().await.reclaim_session();
         cfg.run_id = "resumed-run".into();
         cfg.producer_id = "resumed-producer".into();
         let replay = SharedSink::default();
-        run_fixture(&world, cfg, &script, None, replay.clone(), None)
+        run_fixture(&world, cfg.clone(), &script, None, replay.clone(), None)
             .await
             .unwrap();
+        let recovered = graph(&world, &cfg, None).await;
+        assert_eq!(recovered.observations, tail.observations);
+        assert_eq!(recovered.coverage.sealed_batch_count, 1);
+        assert!(recovered.coverage.unsealed_batches.is_empty());
+        assert_eq!(
+            world
+                .store
+                .service()
+                .lock()
+                .await
+                .get_metadata(GetMetadataRequest {
+                    key: MetadataKey::wal(EXPERIMENT_ID, 0),
+                })
+                .unwrap_err()
+                .kind(),
+            orch_clients::ClientErrorKind::NotFound
+        );
         let replay = projections(&replay);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].payload, observed[0].payload);
@@ -685,6 +752,9 @@ async fn rebin_failure_checkpoints_after_duplicate_batch_completion() {
         .unwrap()
         .contains("scripted rebin failure"));
     assert_eq!(projections(&sink).len(), 4);
+    let graph = graph(&world, &cfg, None).await;
+    assert_eq!(graph.coverage.sealed_batch_count, 4);
+    assert_eq!(graph.observations.len(), 4);
     let store = world.store.service();
     let store = store.lock().await;
     let row = store
@@ -696,4 +766,265 @@ async fn rebin_failure_checkpoints_after_duplicate_batch_completion() {
         orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash).unwrap();
     assert_eq!(checkpoint.status, ExperimentState::Failed);
     assert_eq!(checkpoint.batch_seq, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ancestor_return_reports_a_two_state_cycle() {
+    let world = FakeWorld::new(GridWorld::three_room());
+    let cfg = fixture_config(1, 2);
+    let sink = SharedSink::default();
+    let outcome = run_fixture(
+        &world,
+        cfg.clone(),
+        &[
+            ("0", Verdict::keep(1, 0.0)),
+            ("b0-j0", Verdict::keep(2, 10.0)),
+            ("b1-j0", Verdict::duplicate(1)),
+        ],
+        None,
+        sink.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!((outcome.expansions, outcome.nodes), (2, 2));
+
+    let input = graph(&world, &cfg, None).await;
+    let a = StateHash::new([1; 32]);
+    let b = StateHash::new([2; 32]);
+    assert_eq!(input.nodes[1].parent, Some(NodeId::ROOT));
+    assert_eq!(input.nodes[1].state_hash, b);
+    assert_eq!(
+        input.observations,
+        [GraphObservation {
+            batch_seq: 1,
+            job_idx: 0,
+            parent: NodeId::new(1),
+            matched: Some(NodeId::ROOT),
+            state_hash: a,
+            saw_unresolved: false,
+        }]
+    );
+    assert!(input.coverage.missing_batches.is_empty());
+    assert!(input.coverage.unsealed_batches.is_empty());
+    assert_eq!(input.coverage.sealed_batch_count, 2);
+    assert_eq!(input.coverage.checkpoint_end_exclusive, 2);
+    assert!(input.coverage.unknown_tail);
+    let events = projections(&sink);
+    assert_eq!(events.len(), 1);
+    assert_projection(&events[0], EXPERIMENT_ID, 1, 0, 1, Some(0), 1);
+
+    let report = analyze(&input);
+    assert_eq!(report.cyclic_sccs.len(), 1);
+    assert_eq!(report.cyclic_sccs[0].members, [a, b]);
+    assert_eq!(report.vertices[0].nodes[0].node_id, NodeId::ROOT);
+    assert_eq!(report.vertices[1].nodes[0].node_id, NodeId::new(1));
+    assert_eq!(
+        report.cyclic_sccs[0].witness.as_deref().unwrap(),
+        [
+            WitnessHop {
+                from: a,
+                to: b,
+                evidence: EdgeEvidence::Tree {
+                    parent: NodeId::ROOT,
+                    child: NodeId::new(1)
+                }
+            },
+            WitnessHop {
+                from: b,
+                to: a,
+                evidence: EdgeEvidence::Duplicate {
+                    batch_seq: 1,
+                    job_idx: 0
+                }
+            },
+        ]
+    );
+    assert_eq!(report.terminal_sccs, report.cyclic_sccs);
+    assert_eq!(report.attractor_candidates, report.cyclic_sccs);
+    assert!(report.attractor_candidates[0].coverage_incomplete);
+    assert_eq!(
+        report.counts,
+        ObservationCounts {
+            unique_job_keys: 1,
+            resolved_keys: 1,
+            currently_unresolved_keys: 0,
+            ever_unresolved_keys: 0,
+            distinct_traversal_arcs: 2,
+        }
+    );
+    println!("{report:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cross_branch_duplicate_has_no_return_cycle() {
+    let world = FakeWorld::new(GridWorld::three_room());
+    let mut cfg = fixture_config(2, 2);
+    cfg.config.prune_action = PruneAction::Drop;
+    cfg.config_hash = config_hash(&cfg.config);
+    let sink = SharedSink::default();
+    let outcome = run_fixture(
+        &world,
+        cfg.clone(),
+        &[
+            ("0", Verdict::keep(1, 0.0)),
+            ("b0-j0", Verdict::keep(2, 100.0)),
+            ("b0-j1", Verdict::keep(3, 0.0)),
+            ("b1-j0", Verdict::duplicate(3)),
+            (
+                "b1-j1",
+                Verdict {
+                    prune: true,
+                    ..Verdict::keep(4, 0.0)
+                },
+            ),
+        ],
+        None,
+        sink.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!((outcome.expansions, outcome.nodes), (2, 3));
+    let input = graph(&world, &cfg, None).await;
+    assert_eq!(
+        input.observations,
+        [GraphObservation {
+            batch_seq: 1,
+            job_idx: 0,
+            parent: NodeId::new(1),
+            matched: Some(NodeId::new(2)),
+            state_hash: StateHash::new([3; 32]),
+            saw_unresolved: false,
+        }]
+    );
+    let events = projections(&sink);
+    assert_eq!(events.len(), 1);
+    assert_projection(&events[0], EXPERIMENT_ID, 1, 0, 1, Some(2), 3);
+    let report = analyze(&input);
+    assert!(report.cyclic_sccs.is_empty());
+    assert_eq!(report.terminal_sccs.len(), 1);
+    assert_eq!(report.terminal_sccs[0].members, [StateHash::new([3; 32])]);
+    assert_eq!(report.counts.distinct_traversal_arcs, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_checkpoint_return_is_only_visible_with_an_explicit_tail_bound() {
+    let world = FakeWorld::new(GridWorld::three_room());
+    let mut cfg = fixture_config(1, 2);
+    cfg.config.checkpoint.every_commits = 1;
+    cfg.config_hash = config_hash(&cfg.config);
+    let fired = Arc::new(AtomicBool::new(false));
+    let crash = CrashOnce {
+        point: CrashPoint::AfterCommitBeforeCheckpoint,
+        remaining: 2,
+        fired: fired.clone(),
+    };
+    let script = [
+        ("0", Verdict::keep(1, 0.0)),
+        ("b0-j0", Verdict::keep(2, 10.0)),
+        ("b1-j0", Verdict::duplicate(1)),
+    ];
+    assert!(run_fixture(
+        &world,
+        cfg.clone(),
+        &script,
+        None,
+        SharedSink::default(),
+        Some(Box::new(crash))
+    )
+    .await
+    .is_err());
+    assert!(fired.load(Ordering::Relaxed));
+
+    let prefix = graph(&world, &cfg, None).await;
+    assert_eq!(prefix.coverage.checkpoint_end_exclusive, 1);
+    assert_eq!(prefix.coverage.sealed_batch_count, 1);
+    assert!(prefix.observations.is_empty());
+    let report = analyze(&prefix);
+    assert!(report.cyclic_sccs.is_empty());
+    assert!(report.terminal_sccs[0].coverage_incomplete);
+
+    let tail = graph(&world, &cfg, Some(2)).await;
+    assert_eq!(tail.coverage.sealed_batch_count, 2);
+    assert_eq!(tail.observations.len(), 1);
+    assert_eq!(
+        analyze(&tail).attractor_candidates[0].members,
+        [StateHash::new([1; 32]), StateHash::new([2; 32])]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_resolves_an_unmatched_sibling_only_when_a_match_exists() {
+    let world = FakeWorld::new(GridWorld::three_room());
+    let mut cfg = fixture_config(2, 2);
+    cfg.config.prune_action = PruneAction::Drop;
+    cfg.config.selection.max_visits_per_node = 256;
+    cfg.config_hash = config_hash(&cfg.config);
+    let pruned = Verdict {
+        prune: true,
+        ..Verdict::keep(2, 0.0)
+    };
+    let script = [
+        ("0", Verdict::keep(1, 0.0)),
+        ("b0-j0", pruned),
+        ("b0-j1", Verdict::keep(2, 10.0)),
+        ("b1-j0", Verdict::keep(2, 10.0)),
+        ("b1-j1", pruned),
+    ];
+    let fired = Arc::new(AtomicBool::new(false));
+    let crash = CrashOnce {
+        point: CrashPoint::AfterCommitBeforeCheckpoint,
+        remaining: 2,
+        fired: fired.clone(),
+    };
+    let live = SharedSink::default();
+    assert!(run_fixture(
+        &world,
+        cfg.clone(),
+        &script,
+        None,
+        live.clone(),
+        Some(Box::new(crash))
+    )
+    .await
+    .is_err());
+    assert!(fired.load(Ordering::Relaxed));
+    let before = graph(&world, &cfg, Some(2)).await;
+    assert_eq!(before.observations.len(), 1);
+    assert_eq!(before.observations[0].matched, None);
+    assert!(before.observations[0].saw_unresolved);
+    let observed = projections(&live);
+    assert_eq!(observed.len(), 1);
+    assert_projection(&observed[0], EXPERIMENT_ID, 0, 1, 0, None, 2);
+
+    world.hypervisor.service().lock().await.reclaim_session();
+    let replay = SharedSink::default();
+    let outcome = run_fixture(&world, cfg.clone(), &script, None, replay.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.nodes, 2);
+    let after = graph(&world, &cfg, None).await;
+    assert_eq!(
+        after.observations,
+        [GraphObservation {
+            matched: Some(NodeId::new(1)),
+            ..before.observations[0]
+        }]
+    );
+    let events = projections(&replay);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload, observed[0].payload);
+    assert_projection(&events[1], EXPERIMENT_ID, 0, 1, 0, Some(1), 2);
+    let report = analyze(&after);
+    assert_eq!(
+        report.counts,
+        ObservationCounts {
+            unique_job_keys: 1,
+            resolved_keys: 1,
+            currently_unresolved_keys: 0,
+            ever_unresolved_keys: 1,
+            distinct_traversal_arcs: 1,
+        }
+    );
 }
