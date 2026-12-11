@@ -83,8 +83,10 @@ def compare_qualifying(base, branch):
     require(baseline[4:6] == affected[4:6] and baseline[7] == affected[7],
             "unrelated changes to affected intent")
     for timeline in (base, branch):
-        require(sum(event_fields(line)[:2] == (ts, "escalation-changed") for line in timeline)
-                == int(timeline is branch), "extra escalation at threshold timestamp")
+        require(sum(event_fields(line)[1] == "escalation-changed" for line in timeline)
+                == int(timeline is branch), "unexpected escalation in qualifying fixture")
+        require(not any(event_fields(line)[1] == "loop-signal-unavailable" for line in timeline),
+                "loop signal became unavailable in qualifying fixture")
 
 
 def negative_controls(base, branch):

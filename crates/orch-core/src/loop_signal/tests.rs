@@ -263,12 +263,14 @@ fn loop_signal_resume_coverage_distinguishes_reordering_and_missing_wal() {
     let restored = LoopSignal::restore(signal.snapshot()).unwrap();
     assert!(!restored.covers_resume(3, 3, []));
     assert!(!restored.covers_resume(1, 4, [3]));
+    assert!(!restored.covers_resume(1, 1, []));
     assert!(restored.covers_resume(1, 4, [1, 2, 3]));
     assert_eq!(
         apply(&mut signal, 1, 0, &[retain(0); 6]).threshold_crossing,
         Some(3)
     );
     assert!(signal.covers_resume(3, 3, []));
+    assert!(signal.covers_resume(2, 3, [2]));
 }
 
 #[test]
@@ -337,4 +339,52 @@ fn loop_signal_member_veto_and_future_endpoint_keep_ordinary_coverage_rules() {
         apply(&mut signal, 6, 0, &[retain(0)]),
         LoopOutcome::default()
     );
+}
+
+#[test]
+fn loop_signal_invalid_sequence_cannot_reset_epoch() {
+    let mut signal = LoopSignal::new(hash(0));
+    signal.epoch_spent = true;
+    let before = signal.snapshot();
+    assert!(signal
+        .apply(
+            LoopBatch {
+                seq: u64::MAX,
+                parent: hash(0),
+                slots: &[]
+            },
+            LoopVeto {
+                score_improved: true,
+                ..LoopVeto::default()
+            },
+            |_| true,
+        )
+        .is_err());
+    assert_eq!(signal.snapshot(), before);
+}
+
+#[test]
+fn loop_signal_outside_batch_checks_selectable_provisional_members_once() {
+    let mut signal = LoopSignal::new(hash(0));
+    apply(&mut signal, 0, 0, &[retain(1), retain(2)]);
+    apply(&mut signal, 1, 1, &[retain(1); 6]);
+    let checks = std::cell::Cell::new(0);
+    signal
+        .apply(
+            LoopBatch {
+                seq: 2,
+                parent: hash(2),
+                slots: &[retain(2); 6],
+            },
+            LoopVeto::default(),
+            |members| {
+                assert_eq!(members, [hash(1)]);
+                checks.set(checks.get() + 1);
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(checks.get(), 1);
+    assert_eq!(signal.provisional.members, [hash(1)]);
+    assert_eq!(signal.provisional.batches, 1);
 }

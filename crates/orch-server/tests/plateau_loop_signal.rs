@@ -5,6 +5,7 @@ mod support;
 
 use loop_fixture::{ScriptedScorer, Verdict};
 use orch_checkpoint::{decode_checkpoint, ExperimentState};
+use orch_clients::scorer::*;
 use orch_clients::snapshot_store::{GetMetadataRequest, MetadataKey};
 use orch_core::types::StateHash;
 use orch_fakes::grid::GridWorld;
@@ -88,4 +89,113 @@ async fn online_confirmation_matches_offline_terminal_component() {
             .count(),
         1
     );
+}
+
+struct GoalOnDuplicate {
+    scorer: ScriptedScorer,
+    report_item_error: bool,
+}
+
+macro_rules! forward_scorer {
+    ($method:ident, $request:ty, $response:ty) => {
+        fn $method(&mut self, request: $request) -> orch_clients::ClientResult<$response> {
+            self.scorer.$method(request)
+        }
+    };
+}
+
+impl StateScorerClient for GoalOnDuplicate {
+    forward_scorer!(
+        load_feature_map,
+        LoadFeatureMapRequest,
+        LoadFeatureMapResponse
+    );
+    forward_scorer!(
+        load_scoring_program,
+        LoadScoringProgramRequest,
+        LoadScoringProgramResponse
+    );
+    forward_scorer!(
+        checkpoint_archive,
+        CheckpointArchiveRequest,
+        CheckpointArchiveResponse
+    );
+    forward_scorer!(
+        restore_archive,
+        RestoreArchiveRequest,
+        RestoreArchiveResponse
+    );
+    forward_scorer!(replay_commits, ReplayCommitsRequest, ReplayCommitsResponse);
+
+    fn score_batch(
+        &mut self,
+        request: ScoreBatchRequest,
+    ) -> orch_clients::ClientResult<ScoreBatchResponse> {
+        let goal = request.client_batch_id == "b2";
+        let mut response = self.scorer.score_batch(request)?;
+        if goal {
+            assert!(response.results[0].duplicate);
+            response.results[0].goal_hit = true;
+            if self.report_item_error {
+                response.results[0].error = Some(ItemError {
+                    kind: ItemErrorKind::DecodeFailed,
+                    detail: "scripted per-item error".into(),
+                });
+            }
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn discarded_goal_hit_vetoes_threshold_until_new_returns() {
+    for report_item_error in [false, true] {
+        discarded_goal_fixture(report_item_error).await;
+    }
+}
+
+async fn discarded_goal_fixture(report_item_error: bool) {
+    use orch_clients::observatory::PayloadValue;
+    let mut cfg = runner_config(0x5EED);
+    cfg.config.burst.k_per_expansion = 6;
+    cfg.config.budgets.max_expansions = 6;
+    cfg.config.plateau.window_n = 10;
+    cfg.config_hash = config_hash(&cfg.config);
+    let world = FakeWorld::new(GridWorld::three_room());
+    let mut script = std::collections::BTreeMap::from([("0", Verdict::keep(1, 0.0))]);
+    for batch in 0..6 {
+        for slot in 0..6 {
+            let name: &'static str = Box::leak(format!("b{batch}-j{slot}").into_boxed_str());
+            script.insert(name, Verdict::duplicate(1));
+        }
+    }
+    let scorer = SyncAdapter::new(GoalOnDuplicate {
+        scorer: ScriptedScorer {
+            inner: world.scorer.service().lock().await.clone(),
+            script,
+            malformed: None,
+            reject_rebin: false,
+        },
+        report_item_error,
+    });
+    let sink = SharedSink::default();
+    let (runner, _, _) = ExperimentRunner::start(
+        cfg,
+        sources(),
+        world.hypervisor.clone(),
+        scorer,
+        world.store,
+        world.synth,
+        sink.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    let outcome = runner.run().await.unwrap();
+    assert_eq!(outcome.state, ExperimentState::BudgetExhausted);
+    assert!(outcome.goal_nodes.is_empty());
+    let sink = sink.0.lock().unwrap();
+    let thresholds = sink.events_of_type("loop-stall-detected");
+    assert_eq!(thresholds.len(), 1);
+    assert_eq!(thresholds[0].payload["batch_seq"], PayloadValue::U64(5));
 }

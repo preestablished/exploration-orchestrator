@@ -7,7 +7,7 @@ pub mod ucb;
 use core::fmt;
 
 use crate::frontier::{Frontier, FrontierError};
-use crate::loop_signal::{MAX_PENALTY_COUNT, MIN_BATCHES, PENALTY_STEP};
+use crate::loop_signal::MAX_PENALTY;
 use crate::mirror::CellMirror;
 use crate::plateau::{BacktrackKnobs, PlateauKnobs};
 use crate::rng::DeterministicRng;
@@ -104,9 +104,8 @@ impl<'a> PolicyContext<'a> {
     /// Applies a bounded penalty to candidates whose hashes are in sorted membership.
     #[must_use]
     pub fn with_loop_penalty(mut self, members: &'a [StateHash], decrement: f64) -> Self {
-        let cap = PENALTY_STEP * f64::from(MAX_PENALTY_COUNT - MIN_BATCHES + 1);
-        self.loop_penalty =
-            (decrement > 0.0 && !members.is_empty()).then_some((members, decrement.min(cap)));
+        self.loop_penalty = (decrement > 0.0 && !members.is_empty())
+            .then_some((members, decrement.min(MAX_PENALTY)));
         self
     }
 
@@ -417,6 +416,11 @@ mod tests {
             .with_loop_penalty(&members, 0.25)
             .candidate_snapshots()
             .unwrap();
+        let capped = context()
+            .with_loop_penalty(&members, 2.0)
+            .candidate_snapshots()
+            .unwrap();
+        assert_eq!(capped[1].priority, base[1].priority - 1.0);
         for ((original, zero), biased) in base.iter().zip(zero).zip(biased) {
             assert_eq!(original.priority.to_bits(), zero.priority.to_bits());
             assert_eq!(original.visits, biased.visits);

@@ -10,6 +10,7 @@ use crate::mirror::{CellMirror, SeenMap};
 use crate::tree::{NodePayload, Tree, TreeError};
 use crate::types::{
     CommitDisposition, DiscardReason, ExperimentConfig, FrontierEvictReason, NodeId, PruneAction,
+    SchedMode, StateHash,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +19,7 @@ pub struct CommitRules {
     pub epsilon_keep: f64,
     pub max_visits_per_node: u32,
     pub exhaust_after_dup_expansions: u32,
+    replace_retained_route: bool,
 }
 
 impl CommitRules {
@@ -32,6 +34,7 @@ impl CommitRules {
             epsilon_keep,
             max_visits_per_node,
             exhaust_after_dup_expansions,
+            replace_retained_route: false,
         }
     }
 
@@ -41,6 +44,16 @@ impl CommitRules {
             epsilon_keep: config.plateau.epsilon_s,
             max_visits_per_node: config.selection.max_visits_per_node,
             exhaust_after_dup_expansions: config.selection.exhaust_after_dup_expansions,
+            replace_retained_route: config.scheduling.mode == SchedMode::Deterministic,
+        }
+    }
+
+    /// Ordered decisions route later aliases to the latest retained row.
+    pub fn retain_hash(&self, seen: &mut SeenMap, hash: StateHash, node: NodeId) {
+        if self.replace_retained_route {
+            seen.replace(hash, node);
+        } else {
+            seen.insert(hash, node);
         }
     }
 }
@@ -342,7 +355,13 @@ pub fn preview_batch(
                 CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
                     let node = NodeId::new(next_id);
                     next_id += 1;
-                    routes.insert(hash, node);
+                    if rules.replace_retained_route {
+                        routes.insert(hash, node);
+                    } else {
+                        routes
+                            .entry(hash)
+                            .or_insert_with(|| state.seen.get(hash).unwrap_or(node));
+                    }
                     *count = count.saturating_add(1);
                     ChildCommit::new(disposition, Some(node), None)
                 }
@@ -377,7 +396,7 @@ fn commit_child(
             if disposition == CommitDisposition::PrunedExhausted {
                 state.tree.mark_pruned(child_id)?;
             }
-            state.seen.insert(child.payload.state_hash, child_id);
+            rules.retain_hash(&mut state.seen, child.payload.state_hash, child_id);
             state.cell_mirror.bump(child.payload.cell);
             if disposition == CommitDisposition::Keep {
                 state.frontier.insert(child_id)?;
@@ -477,6 +496,33 @@ mod tests {
 
     fn rules() -> CommitRules {
         CommitRules::new(PruneAction::Exhausted, 0.001, 64, 8)
+    }
+
+    #[test]
+    fn preview_matches_commit_for_alias_routes_and_cell_updates() {
+        let mut state = CommitState::from_root(payload(1, 10.0, 1));
+        let mut rules = CommitRules::new(PruneAction::Exhausted, 0.001, 64, 8);
+        rules.replace_retained_route = true;
+        let children = [
+            ScoredChild::new(payload(2, 11.0, 7)),
+            ScoredChild::new(payload(2, 12.0, 7)).prune(),
+            ScoredChild::new(payload(2, 12.0, 7)).duplicate(),
+            ScoredChild::new(payload(2, 1.0, 7)),
+        ];
+        let before = state.clone();
+        let preview = preview_batch(&state, NodeId::ROOT, &children, &rules).unwrap();
+        assert_eq!(state, before);
+        assert_eq!(preview[2].duplicate_route, preview[1].node_id);
+        assert_eq!(
+            preview[3].disposition,
+            CommitDisposition::Discard(DiscardReason::Regression)
+        );
+        assert_eq!(
+            commit_batch(&mut state, NodeId::ROOT, &children, &rules)
+                .unwrap()
+                .child_commits,
+            preview
+        );
     }
 
     #[test]

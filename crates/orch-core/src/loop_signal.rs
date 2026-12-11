@@ -14,6 +14,7 @@ pub const MIN_BATCHES: u8 = 3;
 pub const MIN_SLOTS: u8 = 16;
 pub const MAX_PENALTY_COUNT: u8 = 6;
 pub const PENALTY_STEP: f64 = 0.25;
+pub const MAX_PENALTY: f64 = PENALTY_STEP * (MAX_PENALTY_COUNT - 2) as f64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unavailable {
@@ -125,16 +126,16 @@ impl LoopSignal {
     }
 
     pub fn penalty(&self) -> f64 {
-        PENALTY_STEP * f64::from(self.confirmed.batches.saturating_sub(MIN_BATCHES - 1))
+        PENALTY_STEP * f64::from(self.confirmed.batches.saturating_sub(2))
     }
 
     pub fn prefix(&self) -> u64 {
         self.prefix
     }
 
-    /// Checks coverage at the durable boundary and through the surviving WAL.
+    /// Checks coverage at the durable boundary and through sorted surviving WAL sequences.
     pub fn covers_resume(&self, bound: u64, next: u64, wal: impl IntoIterator<Item = u64>) -> bool {
-        if self.unavailable.is_some() || self.prefix != bound {
+        if self.unavailable.is_some() || self.prefix < bound {
             return false;
         }
         let mut sparse = self.sparse.iter().copied().peekable();
@@ -155,7 +156,7 @@ impl LoopSignal {
             sparse.next();
             expected += 1;
         }
-        expected == next
+        expected == next && sparse.peek().is_none()
     }
 
     pub fn admitted_hashes(&self) -> impl Iterator<Item = StateHash> + '_ {
@@ -192,14 +193,14 @@ impl LoopSignal {
         if batch.seq < self.prefix || self.sparse.contains(&batch.seq) {
             return Ok(LoopOutcome::default());
         }
+        if batch.seq == u64::MAX {
+            return Err(LoopError("invalid loop sequence"));
+        }
         if veto.score_improved {
             self.epoch_spent = false;
         }
         if self.unavailable.is_some() {
             return Ok(LoopOutcome::default());
-        }
-        if batch.seq == u64::MAX {
-            return Err(LoopError("invalid loop sequence"));
         }
         let mut outcome = LoopOutcome {
             applied: true,
@@ -229,12 +230,13 @@ impl LoopSignal {
             .members
             .binary_search(&batch.parent)
             .is_ok();
-        let already_checked = !provisional_member
+        if !provisional_member
             && !self.provisional.members.is_empty()
-            && has_selectable_member(&self.provisional.members);
-        if provisional_member && eligible.as_ref() != Some(&self.provisional.members)
-            || !provisional_member && !already_checked
+            && has_selectable_member(&self.provisional.members)
         {
+            return Ok(outcome);
+        }
+        if !provisional_member || eligible.as_ref() != Some(&self.provisional.members) {
             self.provisional = Component::default();
         }
         if let Some(members) = eligible {
@@ -261,10 +263,7 @@ impl LoopSignal {
                 }
             }
         }
-        if !self.provisional.members.is_empty() && !has_selectable_member(&self.provisional.members)
-        {
-            self.provisional = Component::default();
-        }
+        self.release_unselectable(has_selectable_member);
         Ok(outcome)
     }
 

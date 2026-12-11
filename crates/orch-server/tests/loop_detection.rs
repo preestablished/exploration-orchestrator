@@ -628,6 +628,32 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         (
             Failure::AfterPut {
                 nth: 1,
+                fail_confirmation: true,
+            },
+            0,
+            2,
+            1,
+            false,
+            Capture::Unsealed,
+            0,
+            0,
+        ),
+        (
+            Failure::AfterPut {
+                nth: 1,
+                fail_confirmation: false,
+            },
+            1,
+            1,
+            3,
+            true,
+            Capture::Sealed,
+            1,
+            1,
+        ),
+        (
+            Failure::AfterPut {
+                nth: 1,
                 fail_confirmation: false,
             },
             0,
@@ -865,7 +891,7 @@ async fn lost_checkpoint_ack_preserves_applied_loop_state_and_ownership() {
     let result = run_scripted(
         &world,
         cfg.clone(),
-        store,
+        store.clone(),
         scripted_scorer(&world, script).await,
         replay.clone(),
         None,
@@ -874,6 +900,21 @@ async fn lost_checkpoint_ack_preserves_applied_loop_state_and_ownership() {
     .unwrap();
     assert_eq!(result.state, ExperimentState::BudgetExhausted);
     assert_eq!(result.expansions, 4);
+    let durable = store.service();
+    let durable = durable.lock().await;
+    let row = durable
+        .get_metadata(GetMetadataRequest {
+            key: MetadataKey::checkpoint(EXPERIMENT_ID),
+        })
+        .unwrap();
+    let checkpoint =
+        orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash).unwrap();
+    assert_eq!(checkpoint.plateau.level, 1);
+    let signal = checkpoint.loop_signal.restore().unwrap();
+    assert_eq!(signal.prefix(), 4);
+    assert_eq!(signal.confirmed().batches, 4);
+    assert!(signal.epoch_spent);
+
     let replay = replay.0.lock().unwrap();
     assert_eq!(replay.events_of_type("batch-completed").len(), 1);
     assert!(replay.events_of_type("loop-stall-detected").is_empty());

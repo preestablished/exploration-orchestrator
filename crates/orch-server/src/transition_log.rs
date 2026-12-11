@@ -1,6 +1,6 @@
 //! Durable duplicate observations and generation-checked updates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use orch_clients::{
     input_synth::BurstId,
@@ -133,6 +133,11 @@ pub(crate) fn decode_batch(
     if batch.batch_seq != seq {
         return Err(DecodeError::Malformed("transition batch sequence mismatch"));
     }
+    validate_shape(&batch)?;
+    Ok(batch)
+}
+
+fn validate_shape(batch: &TransitionBatchV2) -> Result<(), DecodeError> {
     if batch.observations.len() > MAX_JOBS as usize
         || batch.observations.keys().any(|&index| index >= MAX_JOBS)
     {
@@ -181,8 +186,22 @@ pub(crate) fn decode_batch(
         {
             return Err(DecodeError::Malformed("invalid first-seal summary"));
         }
+        let mut retained = BTreeSet::new();
+        for (index, slot) in summary.slots.iter().enumerate() {
+            let observation = batch.observations.get(&(index as u32));
+            let matches_ledger = match *slot {
+                SealedSlot::Resolved { node, hash } => observation
+                    .is_some_and(|obs| obs.matched == Some(node) && obs.state_hash == hash),
+                SealedSlot::Unresolved => observation.is_some_and(|obs| obs.saw_unresolved),
+                SealedSlot::Retained { node, .. } => retained.insert(node),
+                SealedSlot::Other => true,
+            };
+            if !matches_ledger {
+                return Err(DecodeError::Malformed("invalid first-seal slot identity"));
+            }
+        }
     }
-    Ok(batch)
+    Ok(())
 }
 
 fn check_version(bytes: &[u8]) -> Result<(), DecodeError> {
@@ -475,6 +494,17 @@ impl BatchCapture {
         for (&index, &hash) in &self.scorable_hashes {
             verify_observation(&batch.observations, index, hash)?;
         }
+        if let Some(summary) = &batch.summary {
+            for (&index, &expected) in &self.scorable_hashes {
+                if let Some(SealedSlot::Retained { hash, .. } | SealedSlot::Resolved { hash, .. }) =
+                    summary.slots.get(index as usize)
+                {
+                    if *hash != expected {
+                        return Err(corrupt("sealed slot hash contradicts active capture"));
+                    }
+                }
+            }
+        }
         Ok(batch)
     }
 
@@ -497,6 +527,11 @@ impl BatchCapture {
         hash: StateHash,
         matched: Option<NodeId>,
     ) -> ClientResult<Vec<Option<NodeId>>> {
+        if self.scorable_hashes.get(&index) != Some(&hash) {
+            return Err(write_error(corrupt(
+                "duplicate occurrence lies outside the captured slot",
+            )));
+        }
         self.verify(index, hash)?;
         let previous = self.observations().get(&index);
         let emit_unresolved = matched.is_none() && !previous.is_some_and(|obs| obs.saw_unresolved);
@@ -543,6 +578,15 @@ impl BatchCapture {
         owner: Option<MetadataGeneration>,
         decisions: Vec<Option<SlotDecision>>,
     ) -> ClientResult<()> {
+        let ledger = Ledger {
+            store,
+            retry,
+            experiment: &self.empty.experiment_id,
+            owner,
+        };
+        retry_rpc(retry, || ledger.check_owner())
+            .await
+            .map_err(write_error)?;
         self.merge(store, retry, owner, |batch| match &batch.decisions {
             Some(existing) if *existing == decisions => Ok(()),
             None if batch.summary.is_none() => {
@@ -567,6 +611,9 @@ impl BatchCapture {
                 return Ok(());
             }
             if facts.expected > MAX_JOBS as usize
+                || facts.retained.iter().any(|(&index, slot)| {
+                    index as usize >= facts.expected || !matches!(slot, SealedSlot::Retained { .. })
+                })
                 || batch
                     .observations
                     .keys()
@@ -631,6 +678,7 @@ impl BatchCapture {
                     |current| {
                         let mut batch = current.unwrap_or(&self.empty).clone();
                         change(&mut batch)?;
+                        validate_shape(&batch).map_err(decode_error)?;
                         Ok(batch)
                     },
                 )
@@ -752,6 +800,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_actual_v1_marker_and_batch_before_v2_body_decode() {
+        let marker = encode(&(1u8, "example"));
+        let row = encode(&(
+            1u8,
+            "example",
+            0u64,
+            NodeId::ROOT,
+            BTreeMap::<u32, DuplicateObservation>::new(),
+            true,
+        ));
+        assert_eq!(decode_format(&marker, "example"), Err(DecodeError::Version));
+        assert_eq!(decode_batch(&row, "example", 0), Err(DecodeError::Version));
+        assert_eq!(
+            decode_error(DecodeError::Version).message(),
+            "unsupported transition format; start a fresh run"
+        );
+    }
+
+    #[test]
     fn rejects_repeated_map_keys() {
         let batch = batch("example");
         let obs = DuplicateObservation {
@@ -773,6 +840,92 @@ mod tests {
             decode_batch(&bytes, "example", u64::MAX),
             Err(DecodeError::Malformed("noncanonical transition metadata"))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_slot_write_preserves_a_readable_sealed_row() {
+        let store = SyncAdapter::new(InMemorySnapshotStore::new());
+        let retry = RetryPolicy {
+            job_timeout: std::time::Duration::ZERO,
+            retry_max: 0,
+            backoff_base: std::time::Duration::ZERO,
+        };
+        let mut batch = BatchCapture::load(
+            &store,
+            &retry,
+            "example",
+            0,
+            NodeId::ROOT,
+            [(1, StateHash::new([1; 32]))],
+        )
+        .await
+        .unwrap();
+        batch.stage(&store, &retry, None, vec![None]).await.unwrap();
+        let facts = |expected| SealFacts {
+            expected,
+            retained: BTreeMap::new(),
+            observed_node: NodeId::ROOT,
+            score_bits: 0,
+            raw_goal: false,
+        };
+        assert!(batch.seal(&store, &retry, None, facts(2)).await.is_err());
+        assert!(!batch.is_sealed());
+        let sealed = batch.seal(&store, &retry, None, facts(1)).await.unwrap();
+        assert_eq!(sealed.slots, [SealedSlot::Other]);
+        assert!(batch
+            .record(&store, &retry, None, 0, StateHash::new([1; 32]), None)
+            .await
+            .is_err());
+        assert!(batch
+            .record(&store, &retry, None, 1, StateHash::new([1; 32]), None)
+            .await
+            .is_err());
+        assert!(
+            BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [])
+                .await
+                .unwrap()
+                .is_sealed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staging_checks_checkpoint_generation_before_first_put() {
+        let store = SyncAdapter::new(InMemorySnapshotStore::new());
+        let retry = immediate_retry();
+        let key = MetadataKey::checkpoint("example");
+        let owner = store
+            .put_metadata(PutMetadataRequest {
+                key: key.clone(),
+                value: vec![1],
+                expected_generation: MetadataExpectation::CreateOnly,
+            })
+            .await
+            .unwrap()
+            .generation;
+        let mut batch = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [])
+            .await
+            .unwrap();
+        store
+            .put_metadata(PutMetadataRequest {
+                key,
+                value: vec![2],
+                expected_generation: MetadataExpectation::Generation(owner),
+            })
+            .await
+            .unwrap();
+        let error = batch
+            .stage(&store, &retry, Some(owner), vec![None])
+            .await
+            .unwrap_err();
+        assert!(error.message().starts_with(REASON_CAS_OWNERSHIP_LOST));
+        assert!(batch.decisions().is_none());
+        let error = store
+            .get_metadata(GetMetadataRequest {
+                key: MetadataKey::transition_batch("example", 0),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ClientErrorKind::NotFound);
     }
 
     #[tokio::test(start_paused = true)]
@@ -859,6 +1012,47 @@ mod tests {
                 saw_unresolved: true,
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn seal_conflict_freezes_a_match_confirmed_by_the_reread() {
+        let store = SyncAdapter::new(InMemorySnapshotStore::new());
+        let retry = immediate_retry();
+        let hash = StateHash::new([1; 32]);
+        let load = || BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [(0, hash)]);
+        let mut first = load().await.unwrap();
+        first
+            .record(&store, &retry, None, 0, hash, None)
+            .await
+            .unwrap();
+        let mut concurrent = load().await.unwrap();
+        concurrent
+            .record(&store, &retry, None, 0, hash, Some(NodeId::ROOT))
+            .await
+            .unwrap();
+        let sealed = first
+            .seal(
+                &store,
+                &retry,
+                None,
+                SealFacts {
+                    expected: 1,
+                    retained: BTreeMap::new(),
+                    observed_node: NodeId::ROOT,
+                    score_bits: 0,
+                    raw_goal: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sealed.slots,
+            [SealedSlot::Resolved {
+                node: NodeId::ROOT,
+                hash
+            }]
+        );
+        assert!(first.observations()[&0].saw_unresolved);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1014,9 +1208,16 @@ mod tests {
             .unwrap()
             .generation;
         let parent = NodeId::new(u64::MAX);
-        let mut pending = BatchCapture::load(&store, &retry, "example", u64::MAX, parent, [])
-            .await
-            .unwrap();
+        let mut pending = BatchCapture::load(
+            &store,
+            &retry,
+            "example",
+            u64::MAX,
+            parent,
+            [(0, StateHash::new([1; 32]))],
+        )
+        .await
+        .unwrap();
         let key = MetadataKey::transition_batch("example", u64::MAX);
         let bytes = encode(&batch("example"));
         let existing = store

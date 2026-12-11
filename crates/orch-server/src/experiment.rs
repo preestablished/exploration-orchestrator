@@ -329,6 +329,7 @@ where
     ladder: EscalationLadder,
     loop_signal: LoopSignal,
     adopted_mirror_rows: BTreeSet<NodeId>,
+    ordered_tail: BTreeSet<NodeId>,
     fingerprints: FingerprintRegistry,
     fingerprint: Option<ConfigFingerprint>,
     batch_seq: u64,
@@ -532,6 +533,7 @@ where
             ladder: EscalationLadder::from_knobs(&plateau_knobs),
             loop_signal: LoopSignal::default(),
             adopted_mirror_rows: BTreeSet::new(),
+            ordered_tail: BTreeSet::new(),
             fingerprints: FingerprintRegistry::new(),
             fingerprint: None,
             batch_seq: 0,
@@ -813,6 +815,9 @@ where
 
         let mut decoded: Vec<(NodeMeta, OrchNodeAttrsV1)> = Vec::with_capacity(nodes.len());
         for node in nodes {
+            if node.experiment_id != self.cfg.experiment_id {
+                return Err(loop_data_loss("node row belongs to a different experiment"));
+            }
             let attrs = decode_node_attrs(&node.attrs)?;
             decoded.push((node, attrs));
         }
@@ -855,35 +860,58 @@ where
         let mut mirror = CellMirror::from_sorted_counts(checkpoint.cell_mirror.clone());
         let mut seen = SeenMap::new();
         for (hash, node) in &checkpoint.seen {
+            if tree
+                .get(*node)
+                .is_none_or(|record| record.state_hash != *hash)
+            {
+                return Err(loop_data_loss(
+                    "checkpoint seen route contradicts durable tree",
+                ));
+            }
             seen.insert(*hash, *node);
         }
         let checkpoint_seen: BTreeSet<_> = checkpoint.seen.iter().map(|(hash, _)| *hash).collect();
         let mut post_checkpoint = Vec::new();
+        let mut caught_up = BTreeSet::new();
         let mut streaks = Vec::new();
+        let ordered_replay = self.deterministic()
+            && !intents.is_empty()
+            && intents
+                .iter()
+                .map(|intent| intent.seq)
+                .eq((checkpoint.batch_seq..).take(intents.len()));
 
         for (meta, attrs) in &decoded {
             let id = meta.node_id;
-            // Post-checkpoint nodes: catch the mirrors up from their attrs.
-            if !checkpoint_seen.contains(&attrs.synth.state_hash)
-                && seen.get(attrs.synth.state_hash).is_none()
-            {
-                seen.insert(attrs.synth.state_hash, id);
-                mirror.bump(attrs.synth.cell_key);
-                if id != NodeId::ROOT {
+            let ordered_tail = ordered_replay && id > checkpoint.last_committed_node;
+            if ordered_tail {
+                self.ordered_tail.insert(id);
+            }
+
+            // Catch the scorer up from durable rows. An ordered tail stays
+            // out of selection state until its own WAL batch adopts it.
+            let hash = attrs.synth.state_hash;
+            if !checkpoint_seen.contains(&hash) {
+                if !ordered_tail && seen.get(hash).is_none() {
+                    seen.insert(hash, id);
+                    mirror.bump(attrs.synth.cell_key);
                     self.adopted_mirror_rows.insert(id);
+                }
+                if id != NodeId::ROOT && caught_up.insert(hash) {
                     post_checkpoint.push(CommittedState {
-                        state_hash: attrs.synth.state_hash,
+                        state_hash: hash,
                         cell_key: attrs.synth.cell_key,
                     });
                 }
             }
-            let status = if self.deterministic() && weights.contains_key(&id) {
+            let status = if self.deterministic()
+                && meta.status == NodeStatus::Expanded
+                && weights.contains_key(&id)
+            {
                 NodeStatus::Frontier
             } else {
                 meta.status
             };
-            let ordered_tail =
-                self.deterministic() && !intents.is_empty() && id > checkpoint.last_committed_node;
             match status {
                 NodeStatus::Frontier if ordered_tail => {}
                 NodeStatus::Expanded if ordered_tail => {}
@@ -899,6 +927,9 @@ where
                 }
                 NodeStatus::Goal => {
                     tree.mark_goal(id).ok();
+                    if self.deterministic() && weights.contains_key(&id) {
+                        frontier.insert(id).ok();
+                    }
                     if !self.goal_nodes.contains(&id) {
                         self.goal_nodes.push(id);
                     }
@@ -995,6 +1026,14 @@ where
         {
             return Err(loop_data_loss(
                 "checkpoint loop graph references an unknown hash",
+            ));
+        }
+        if self.deterministic()
+            && self.loop_signal.unavailable().is_none()
+            && self.loop_signal.prefix() > checkpoint.batch_seq
+        {
+            return Err(loop_data_loss(
+                "ordered loop prefix exceeds the checkpoint bound",
             ));
         }
         if !self.loop_signal.covers_resume(
@@ -1190,10 +1229,11 @@ where
         // deterministic mode (§8.2 step 2). Each surviving intent re-runs
         // its pure jobs and re-commits with adoption of already-committed
         // children, reproducing the original run's effects exactly.
-        while let Some(intent) = self.replay_queue.pop_front() {
+        while !self.replay_queue.is_empty() {
             if !self.handle_control(pipeline, inflight).await? {
                 return Ok(());
             }
+            let intent = self.replay_queue.pop_front().expect("replay intent");
             self.dispatch_replay(pipeline, &intent).await?;
             let done = pipeline.next_completed().await?.ok_or_else(|| {
                 ClientError::new(ClientErrorKind::Internal, "pipeline ended during replay")
@@ -1537,6 +1577,7 @@ where
         done: BatchResult,
         intent: &ExpansionIntent,
     ) -> ClientResult<Option<NodeId>> {
+        let expected = validate_result_slots(&done, intent)?;
         let jobs: Vec<&JobResult> = done
             .jobs
             .iter()
@@ -1582,7 +1623,6 @@ where
         };
 
         let children = self.scored_children(&scorable, &results)?;
-        let expected = validate_result_slots(&done, intent)?;
         self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
         self.ensure_checkpoint_owner("node-commit").await?;
         let mut transition = BatchCapture::load(
@@ -1797,9 +1837,7 @@ where
                         |(_, score)| score,
                     )
                     .to_bits(),
-                raw_goal: results
-                    .iter()
-                    .any(|result| result.error.is_none() && result.goal_hit),
+                raw_goal: results.iter().any(|result| result.goal_hit),
             },
             (committed_count, discarded_count),
         )
@@ -1878,6 +1916,7 @@ where
     ) -> ClientResult<Option<NodeId>> {
         use orch_core::commit::update_parent_exhaustion;
 
+        let expected = validate_result_slots(&done, intent)?;
         let jobs: Vec<&JobResult> = done
             .jobs
             .iter()
@@ -1919,7 +1958,6 @@ where
             .await?
         };
 
-        let expected = validate_result_slots(&done, intent)?;
         self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
         self.ensure_checkpoint_owner("node-commit").await?;
         let mut transition = BatchCapture::load(
@@ -1951,6 +1989,19 @@ where
                 &rules,
             )
             .await?;
+        if let Some(slots) = &decisions {
+            for (job, result) in scorable.iter().zip(&results) {
+                let decision = slots[job.job_idx as usize]
+                    .as_ref()
+                    .expect("validated staged slot");
+                if decision.hash != result.state_hash
+                    || decision.burst != job.burst.burst.burst_id
+                    || decision.cell != result.novelty_detail.cell_key
+                {
+                    return Err(loop_data_loss("replayed slot contradicts staged identity"));
+                }
+            }
+        }
         let mut retained = BTreeMap::new();
 
         for (&index, observation) in transition.observations() {
@@ -2014,14 +2065,16 @@ where
                 if adopted {
                     retained.insert(job.job_idx, retained_slot(job, existing, hash));
                     if let Some(decision) = decision {
-                        if decision.commit.disposition == CommitDisposition::Keep && !decision.goal
+                        self.ordered_tail.remove(&existing);
+                        if decision.commit.disposition == CommitDisposition::Keep
+                            && !self.commit_state.frontier.contains(existing)
                         {
                             self.commit_state
                                 .frontier
                                 .insert(existing)
                                 .map_err(loop_data_loss)?;
                         }
-                        self.commit_state.seen.insert(hash, existing);
+                        rules.retain_hash(&mut self.commit_state.seen, hash, existing);
                         if !self.adopted_mirror_rows.remove(&existing) {
                             self.commit_state.cell_mirror.bump(cell);
                         }
@@ -2038,10 +2091,14 @@ where
                         .get(existing)
                         .expect("adopted node in tree");
                     if decision.is_some_and(|slot| {
-                        record.cell != slot.cell || record.score.get().to_bits() != slot.score_bits
+                        let kept = slot.commit.disposition == CommitDisposition::Keep;
+                        record.cell != slot.cell
+                            || record.score.get().to_bits() != slot.score_bits
+                            || record.goal != (kept && slot.goal)
+                            || (record.status == NodeStatus::Pruned) == kept
                     }) {
                         return Err(loop_data_loss(
-                            "adopted child contradicts staged score or cell",
+                            "adopted child contradicts staged score, cell, or disposition",
                         ));
                     }
                     if best_committed.is_none_or(|(_, best)| record.score.get() > best) {
@@ -2111,7 +2168,7 @@ where
                         })?;
                     self.commit_state.ensure_tracking(node_id);
                     self.commit_state.tree.mark_pruned(node_id).ok();
-                    self.commit_state.seen.insert(hash, node_id);
+                    rules.retain_hash(&mut self.commit_state.seen, hash, node_id);
                     self.commit_state.cell_mirror.bump(cell);
                     self.create_child_node(node_id, parent, job, result, NodeStatus::Pruned)
                         .await?;
@@ -2189,8 +2246,14 @@ where
                             )
                         })?;
                     self.commit_state.ensure_tracking(node_id);
-                    self.commit_state.seen.insert(hash, node_id);
+                    rules.retain_hash(&mut self.commit_state.seen, hash, node_id);
                     self.commit_state.cell_mirror.bump(cell);
+                    if decision.is_some() || !result.goal_hit {
+                        self.commit_state
+                            .frontier
+                            .insert(node_id)
+                            .map_err(loop_data_loss)?;
+                    }
                     let status = if result.goal_hit {
                         self.commit_state.tree.mark_goal(node_id).ok();
                         if goal_node.is_none() {
@@ -2198,7 +2261,6 @@ where
                         }
                         NodeStatus::Goal
                     } else {
-                        self.commit_state.frontier.insert(node_id).ok();
                         NodeStatus::Frontier
                     };
                     self.create_child_node(node_id, parent, job, result, status)
@@ -2295,11 +2357,7 @@ where
                     )
                     .to_bits(),
                 raw_goal: decisions.as_ref().map_or_else(
-                    || {
-                        results
-                            .iter()
-                            .any(|result| result.error.is_none() && result.goal_hit)
-                    },
+                    || results.iter().any(|result| result.goal_hit),
                     |decisions| decisions.iter().flatten().any(|decision| decision.goal),
                 ),
             },
@@ -2371,7 +2429,7 @@ where
             if result.prune || job.verdict == JobVerdict::GuestHang {
                 child = child.prune();
             }
-            if result.error.is_none() && result.goal_hit {
+            if result.goal_hit {
                 child = child.goal();
             }
             children.push(child);
@@ -2420,6 +2478,9 @@ where
             return Err(loop_data_loss(
                 "durable child predates deterministic decisions",
             ));
+        }
+        if jobs.len() != children.len() {
+            return Err(loop_data_loss("scorable jobs and preview inputs differ"));
         }
         let preview =
             preview_batch(&self.commit_state, parent, children, rules).map_err(commit_error)?;
@@ -2964,31 +3025,18 @@ where
         self.crash_check(CrashPoint::AfterCheckpointArchive)?;
 
         let bound = self.effective_checkpoint_seq();
-        if (self.deterministic() || self.status == ExperimentState::Failed)
-            && self.loop_signal.prefix() != bound
-        {
-            self.latch_loop(Unavailable::TerminalPartial, bound);
-        }
-        let mut checkpoint =
-            self.build_checkpoint(&checkpoint_id, &archive.archive_ref, archive.archive_seq)?;
-        let encode = |checkpoint: &CheckpointV2| {
-            encode_checkpoint(checkpoint)
-                .map_err(|error| ClientError::new(ClientErrorKind::Internal, error.to_string()))
-        };
-        let mut bytes = encode(&checkpoint)?;
-        if bytes.len() > orch_checkpoint::MAX_CHECKPOINT_BYTES
-            && self.loop_signal.unavailable().is_none()
-        {
-            self.latch_loop(Unavailable::CheckpointBytes, bound);
-            checkpoint.loop_signal = self.loop_signal.snapshot().into();
-            bytes = encode(&checkpoint)?;
-        }
-        if bytes.len() > orch_checkpoint::MAX_CHECKPOINT_BYTES {
-            return Err(ClientError::new(
-                ClientErrorKind::Internal,
-                "checkpoint exceeds 16 MiB",
+        let prefix = self.loop_signal.prefix();
+        if self.deterministic() && self.loop_signal.unavailable().is_none() && prefix > bound {
+            return Err(loop_data_loss(
+                "ordered loop prefix exceeds the checkpoint bound",
             ));
         }
+        if (self.deterministic() || self.status == ExperimentState::Failed) && prefix < bound {
+            self.latch_loop(Unavailable::TerminalPartial, bound);
+        }
+        let checkpoint =
+            self.build_checkpoint(&checkpoint_id, &archive.archive_ref, archive.archive_seq)?;
+        let bytes = self.encode_checkpoint_for_store(checkpoint)?;
 
         self.crash_check(CrashPoint::BeforeCasPut)?;
         let store = self.store.clone();
@@ -3055,6 +3103,32 @@ where
         Ok(())
     }
 
+    fn encode_checkpoint_for_store(
+        &mut self,
+        mut checkpoint: CheckpointV2,
+    ) -> ClientResult<Vec<u8>> {
+        let bound = checkpoint.batch_seq;
+        let encode = |checkpoint: &CheckpointV2| {
+            encode_checkpoint(checkpoint)
+                .map_err(|error| ClientError::new(ClientErrorKind::Internal, error.to_string()))
+        };
+        let mut bytes = encode(&checkpoint)?;
+        if bytes.len() > orch_checkpoint::MAX_CHECKPOINT_BYTES
+            && self.loop_signal.unavailable().is_none()
+        {
+            self.latch_loop(Unavailable::CheckpointBytes, bound);
+            checkpoint.loop_signal = (&self.loop_signal).into();
+            bytes = encode(&checkpoint)?;
+        }
+        if bytes.len() > orch_checkpoint::MAX_CHECKPOINT_BYTES {
+            return Err(ClientError::new(
+                ClientErrorKind::Internal,
+                "checkpoint exceeds 16 MiB",
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn build_checkpoint(
         &self,
         checkpoint_id: &str,
@@ -3084,7 +3158,12 @@ where
             experiment_id: self.cfg.experiment_id.clone(),
             config_hash: self.cfg.config_hash,
             last_committed_node: NodeId::new(
-                self.commit_state.tree.next_id().get().saturating_sub(1),
+                self.ordered_tail
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| self.commit_state.tree.next_id())
+                    .get()
+                    .saturating_sub(1),
             ),
             batch_seq: self.effective_checkpoint_seq(),
             expansions: self.expansions,
@@ -3132,7 +3211,7 @@ where
                     max_level: knobs.ladder.max_level.get(),
                 },
             },
-            loop_signal: self.loop_signal.snapshot().into(),
+            loop_signal: (&self.loop_signal).into(),
             goal_nodes: self.goal_nodes.clone(),
             status: self.status,
         })
@@ -3166,6 +3245,9 @@ fn retained_slot(job: &JobResult, node: NodeId, hash: StateHash) -> SealedSlot {
 }
 
 fn validate_result_slots(done: &BatchResult, intent: &ExpansionIntent) -> ClientResult<usize> {
+    if done.seq == u64::MAX {
+        return Err(loop_data_loss("invalid completed batch sequence"));
+    }
     if done.seq != intent.seq || done.parent != intent.node {
         return Err(loop_data_loss(
             "completed batch contradicts dispatch intent",

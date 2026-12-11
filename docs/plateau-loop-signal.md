@@ -83,13 +83,17 @@ the canonical graph cap well before the default one-million-node budget.
 
 V2 transition metadata freezes the first-seal projection. Deterministic mode
 also stages slot decisions before child and visit writes so replay can use the
-same dispositions, IDs and score inputs. V2 checkpoints record the applied
-graph prefix, out-of-order applications, confirmation counters and spent bit.
-Fast mode admits completed batches in commit order. A routine Fast checkpoint
-can preserve holes in that order while work is in flight. If recovery has
-lost an unapplied sequence, it drops the adjustment before replaying later
-evidence. Existing V1 runs require a fresh experiment. The wire configuration,
-hashing, ledger events and offline report shape are unchanged.
+same dispositions, IDs and score inputs. V2 checkpoints encode a length-delimited postcard loop section. It contains a
+sorted hash table, sorted arcs and component members indexed into the table,
+confirmation counters, the spent bit, and separate sequence coverage
+(a contiguous applied prefix and any sparse applications above it).
+Deterministic recovery derives the same logical loop state for the same
+batches. Fast mode admits completed batches in commit order, so results can
+differ when completion order changes. A routine Fast checkpoint remains active
+with holes while work is in flight. If recovery has lost an unapplied sequence,
+it drops the adjustment for the rest of the experiment before replaying later
+evidence. Existing V1 runs require a fresh experiment.
+
 
 On a threshold crossing the runner emits `loop-stall-detected` with
 `experiment_id`, `batch_seq`, `parent_node_id`, `scc_states` and
@@ -98,4 +102,6 @@ On a threshold crossing the runner emits `loop-stall-detected` with
 the first latch. Reasons are `vertex_cap`, `arc_cap`, `sparse_cap`,
 `future_endpoint`, `resume_gap`, `terminal_partial` and `checkpoint_bytes`.
 Events can repeat across attempts before a successful checkpoint. Use
-experiment ID, event type and batch sequence to identify a logical threshold.
+experiment ID, event type and batch sequence to deduplicate repeated delivery
+for the same batch. In Fast mode, changed completion order can produce a
+threshold on a different batch.

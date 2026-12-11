@@ -122,7 +122,9 @@ pub enum LoopAnalysisError {
 impl std::fmt::Display for LoopAnalysisError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnsupportedStore => f.write_str("missing or unsupported transition format"),
+            Self::UnsupportedStore => {
+                f.write_str("missing or unsupported transition format; start a fresh run")
+            }
             Self::MissingCheckpoint => f.write_str("missing experiment checkpoint"),
             Self::BoundBelowCheckpoint {
                 requested,

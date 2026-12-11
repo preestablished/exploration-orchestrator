@@ -38,6 +38,8 @@ fn absent_marker_unsupported_version_and_missing_checkpoint_are_distinct() {
     let key = MetadataKey::transition_format(EXPERIMENT_ID);
     let read = |store: &InMemorySnapshotStore| load_graph(store, EXPERIMENT_ID, &[0; 32], None);
     assert_eq!(read(&store), Err(LoopAnalysisError::UnsupportedStore));
+    put(&mut store, key.clone(), format(EXPERIMENT_ID, 1));
+    assert_eq!(read(&store), Err(LoopAnalysisError::UnsupportedStore));
     put(&mut store, key.clone(), format(EXPERIMENT_ID, 3));
     assert_eq!(read(&store), Err(LoopAnalysisError::UnsupportedStore));
     put(
@@ -149,6 +151,23 @@ async fn validates_empty_seal_parent_batch_scope_and_matched_hash() {
     let store = world.store.service();
     let mut store = store.lock().await;
     let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
+    put(
+        &mut store,
+        key.clone(),
+        postcard::to_allocvec(&(
+            1u8,
+            EXPERIMENT_ID,
+            0u64,
+            NodeId::ROOT,
+            BTreeMap::<u32, DuplicateObservation>::new(),
+            true,
+        ))
+        .unwrap(),
+    );
+    let error = load_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("unsupported transition format; start a fresh run"));
     let mut record = TransitionBatchV2 {
         version: TRANSITION_FORMAT_VERSION,
         experiment_id: EXPERIMENT_ID.into(),

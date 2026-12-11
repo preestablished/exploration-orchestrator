@@ -67,7 +67,16 @@ async fn ladder_unsticks_the_corridor_and_the_control_fails_the_budget() {
     // Both arms share the budget; the assertion is the *relative* gap, not
     // a co-tuned cliff (review finding): the ladder run must reach the goal
     // inside the budget the control exhausts, with clear headroom.
-    let (control, _) = run_corridor(seed, 0).await;
+    let (control, control_sink) = run_corridor(seed, 0).await;
+    {
+        let control_events = control_sink.0.lock().expect("control sink");
+        assert!(control_events
+            .events_of_type("loop-stall-detected")
+            .is_empty());
+        assert!(control_events
+            .events_of_type("escalation-changed")
+            .is_empty());
+    }
     assert_ne!(
         control.state,
         ExperimentState::GoalReached,
