@@ -10,7 +10,7 @@ use crate::test_support::{config_hash, runner_config, sources, FakeWorld, EXPERI
 use crate::{
     experiment::ExperimentRunner,
     transition_log::{
-        DuplicateObservation, TransitionBatchV1, TransitionFormatV1, TRANSITION_FORMAT_VERSION,
+        DuplicateObservation, TransitionBatchV2, TransitionFormatV2, TRANSITION_FORMAT_VERSION,
     },
 };
 
@@ -25,7 +25,7 @@ fn put(store: &mut InMemorySnapshotStore, key: MetadataKey, value: Vec<u8>) {
 }
 
 fn format(experiment_id: &str, version: u8) -> Vec<u8> {
-    postcard::to_allocvec(&TransitionFormatV1 {
+    postcard::to_allocvec(&TransitionFormatV2 {
         version,
         experiment_id: experiment_id.into(),
     })
@@ -38,7 +38,7 @@ fn absent_marker_unsupported_version_and_missing_checkpoint_are_distinct() {
     let key = MetadataKey::transition_format(EXPERIMENT_ID);
     let read = |store: &InMemorySnapshotStore| load_graph(store, EXPERIMENT_ID, &[0; 32], None);
     assert_eq!(read(&store), Err(LoopAnalysisError::UnsupportedStore));
-    put(&mut store, key.clone(), format(EXPERIMENT_ID, 2));
+    put(&mut store, key.clone(), format(EXPERIMENT_ID, 3));
     assert_eq!(read(&store), Err(LoopAnalysisError::UnsupportedStore));
     put(
         &mut store,
@@ -46,7 +46,7 @@ fn absent_marker_unsupported_version_and_missing_checkpoint_are_distinct() {
         format("other", TRANSITION_FORMAT_VERSION),
     );
     assert_eq!(read(&store), Err(LoopAnalysisError::Scope));
-    put(&mut store, key.clone(), vec![255]);
+    put(&mut store, key.clone(), vec![TRANSITION_FORMAT_VERSION]);
     assert!(matches!(read(&store), Err(LoopAnalysisError::Malformed(_))));
     put(
         &mut store,
@@ -149,13 +149,19 @@ async fn validates_empty_seal_parent_batch_scope_and_matched_hash() {
     let store = world.store.service();
     let mut store = store.lock().await;
     let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
-    let mut record = TransitionBatchV1 {
+    let mut record = TransitionBatchV2 {
         version: TRANSITION_FORMAT_VERSION,
         experiment_id: EXPERIMENT_ID.into(),
         batch_seq: 0,
         parent: NodeId::new(u64::MAX),
         observations: BTreeMap::new(),
-        sealed: true,
+        decisions: None,
+        summary: Some(crate::transition_log::SealedLoopBatch {
+            slots: vec![crate::transition_log::SealedSlot::Other; 1],
+            observed_node: NodeId::ROOT,
+            score_bits: 0,
+            raw_goal: false,
+        }),
     };
     let load = |store: &InMemorySnapshotStore| load_graph(store, EXPERIMENT_ID, &hash, None);
     put(
@@ -175,7 +181,7 @@ async fn validates_empty_seal_parent_batch_scope_and_matched_hash() {
         postcard::to_allocvec(&record).unwrap(),
     );
     assert_eq!(load(&store), Err(LoopAnalysisError::Scope));
-    put(&mut store, key.clone(), vec![255]);
+    put(&mut store, key.clone(), vec![TRANSITION_FORMAT_VERSION]);
     assert!(matches!(load(&store), Err(LoopAnalysisError::Malformed(_))));
     record.experiment_id = EXPERIMENT_ID.into();
     record.observations.insert(

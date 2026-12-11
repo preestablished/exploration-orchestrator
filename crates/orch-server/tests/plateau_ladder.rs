@@ -21,9 +21,9 @@ fn corridor_config(seed: u64, max_level: u32) -> RunnerConfig {
     config.selection.gamma = 0.02;
     config.selection.max_visits_per_node = 1_000_000;
     config.selection.exhaust_after_dup_expansions = 1_000_000;
-    // Measured solve points for this seed: ladder 222, control 324. The
-    // shared budget sits at the midpoint so both outcomes carry >=15%
-    // margin (review finding: no single-expansion cliff).
+    // With this seed, the active ladder reaches the goal after 196 expansions
+    // with loop evidence and 222 on the pinned base. The L0 control exhausts
+    // the shared 273-expansion budget on both revisions.
     config.budgets.max_expansions = 273;
     config.plateau.window_n = 12;
     config.plateau.ladder.backtrack_kappa = 5.0;

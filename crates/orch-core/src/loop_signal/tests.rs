@@ -254,3 +254,87 @@ fn loop_signal_probe_caps() {
     assert_eq!(bipartite(false).unwrap().len(), 128);
     assert!(bipartite(true).is_none());
 }
+
+#[test]
+fn loop_signal_resume_coverage_distinguishes_reordering_and_missing_wal() {
+    let mut signal = LoopSignal::new(hash(0));
+    apply(&mut signal, 0, 0, &[retain(0); 6]);
+    apply(&mut signal, 2, 0, &[retain(0); 6]);
+    let restored = LoopSignal::restore(signal.snapshot()).unwrap();
+    assert!(!restored.covers_resume(3, 3, []));
+    assert!(!restored.covers_resume(1, 4, [3]));
+    assert!(restored.covers_resume(1, 4, [1, 2, 3]));
+    assert_eq!(
+        apply(&mut signal, 1, 0, &[retain(0); 6]).threshold_crossing,
+        Some(3)
+    );
+    assert!(signal.covers_resume(3, 3, []));
+}
+
+#[test]
+fn loop_signal_member_veto_and_future_endpoint_keep_ordinary_coverage_rules() {
+    let mut signal = LoopSignal::new(hash(0));
+    for seq in 0..3 {
+        apply(&mut signal, seq, 0, &[retain(0); 6]);
+    }
+    signal.epoch_spent = true;
+    let veto = |signal: &mut LoopSignal, seq, veto| {
+        signal
+            .apply(
+                LoopBatch {
+                    seq,
+                    parent: hash(0),
+                    slots: &[retain(0); 6],
+                },
+                veto,
+                |_| true,
+            )
+            .unwrap()
+    };
+    assert!(
+        !veto(
+            &mut signal,
+            0,
+            LoopVeto {
+                score_improved: true,
+                ..LoopVeto::default()
+            }
+        )
+        .applied
+    );
+    assert!(signal.epoch_spent);
+    assert_eq!(signal.penalty(), 0.25);
+    assert!(
+        veto(
+            &mut signal,
+            3,
+            LoopVeto {
+                goal: true,
+                ..LoopVeto::default()
+            }
+        )
+        .applied
+    );
+    assert_eq!(signal.penalty(), 0.0);
+    assert!(signal.epoch_spent);
+    assert!(
+        veto(
+            &mut signal,
+            4,
+            LoopVeto {
+                score_improved: true,
+                ..LoopVeto::default()
+            }
+        )
+        .applied
+    );
+    assert!(!signal.epoch_spent);
+    assert_eq!(
+        apply(&mut signal, 5, 0, &[LoopSlot::Resolved(hash(2))]).unavailable,
+        Some(Unavailable::FutureEndpoint)
+    );
+    assert_eq!(
+        apply(&mut signal, 6, 0, &[retain(0)]),
+        LoopOutcome::default()
+    );
+}

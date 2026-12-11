@@ -254,17 +254,17 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
 
 ```text
      1	# Loop detection
-     2	
+     2
      3	Dec 10, 2026 amendment to Exploration Orchestrator ARCHITECTURE §4 and API §6.
-     4	
+     4
      5	## Commit Rules
-     6	
+     6
      7	Pruning takes precedence over duplicate discard. The runner keeps its existing
      8	visit and cell-mirror bookkeeping, scorer archive updates, and single-parent
      9	tree. Kept children and children retained by the exhausted prune policy get
     10	parent-child edges from their stored node rows. A prune-drop, regression, or
     11	job without a capture adds no edge.
-    12	
+    12
     13	A duplicate discard also records an observation from the expanded parent to
     14	the existing node with the same canonical child hash. Each occurrence has the
     15	key `(experiment_id, batch_seq, job_idx)`, using the dispatch sequence and
@@ -272,11 +272,11 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     17	and an unresolved diagnostic. It contributes no traversal arc until replay
     18	actually matches it to a stored node. The first verified endpoint remains
     19	authoritative and a later match preserves the earlier unresolved diagnostic.
-    20	
+    20
     21	## Events and Storage
-    22	
+    22
     23	The `duplicate-transition` event carries these payload fields.
-    24	
+    24
     25	| Field | Payload type | Meaning |
     26	| --- | --- | --- |
     27	| `experiment_id` | Text | Durable experiment identity |
@@ -285,23 +285,23 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     30	| `state_hash` | Text | Canonical child hash as 64 lowercase hexadecimal digits |
     31	| `batch_seq` | Unsigned integer | Dispatch sequence |
     32	| `job_idx` | Unsigned integer | Original job slot |
-    33	
+    33
     34	The envelope's run and producer IDs attribute an emission to its session.
     35	The logical timestamp follows the expansion counter. Replay can emit an
     36	occurrence again, including both the unresolved and resolved projections for
     37	the same key. Deduplicate by the occurrence key, retain the sole resolved
     38	endpoint, and OR the presence of unresolved projections. Conflicting resolved
     39	endpoints indicate corrupt projections. Merge order has no effect.
-    40	
+    40
     41	The event emitter has a bounded buffer and may drop events. Legacy node events
     42	carry only part of the state information. Offline analysis reads snapshot-store
     43	node rows and the orchestrator's transition metadata. Per-batch records and
     44	the experiment's format marker survive WAL truncation. A seal means one
     45	incarnation finished duplicate capture for that batch. Replay can append
     46	observations to an already sealed batch.
-    47	
+    47
     48	## Report Contract
-    49	
+    49
     50	`load_graph` takes a quiesced store, the experiment ID, the effective config
     51	hash, and an optional exclusive batch bound. It reads all current node rows and
     52	scans duplicate batches from zero to the checkpoint bound by default. A larger
@@ -309,7 +309,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     54	unsealed records are reported separately, and either can precede other
     55	records included in the scan. The report retains an unknown-tail indicator
     56	because the store provides no independent complete-run bound.
-    57	
+    57
     58	`analyze` groups node rows by canonical hash and combines tree arcs with
     59	resolved duplicate arcs. A cyclic strongly connected component (SCC) has
     60	multiple mutually reachable hashes or a singleton with a self-edge. A
@@ -318,40 +318,40 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     63	their components separately from scan coverage. A cycle witness is a closed
     64	directed walk with evidence for every hop, preferring the smallest tree edge
     65	by node IDs and then the smallest duplicate occurrence key.
-    66	
+    66
     67	The report counts unique job keys, resolved keys, currently unresolved keys,
     68	and keys that were ever unresolved. A key that gains a match still counts as
     69	ever unresolved. Traversal arcs are counted separately because several job
     70	keys, or a tree edge and a duplicate observation, can share an arc.
-    71	
+    71
     72	In the fake-backed ancestor fixture, the runner keeps B from A and later
     73	records B→A. Once the runner has stopped, inspect the shared fake store with
     74	the experiment ID and effective config hash saved before starting it.
-    75	
+    75
     76	```rust
     77	use orch_server::loop_analysis::{analyze, load_graph};
-    78	
+    78
     79	let store = world.store.service();
     80	let store = store.lock().await;
     81	let input = load_graph(&*store, &experiment_id, &config_hash, None)?;
     82	let report = analyze(&input);
     83	println!("{report:#?}");
     84	```
-    85	
+    85
     86	The `ancestor_return_reports_a_two_state_cycle` test asserts two sealed
     87	batches, one resolved duplicate, and two distinct arcs. It checks both members,
     88	their node IDs, and the provenance of A→B and B→A before printing the report.
-    89	
+    89
     90	```sh
     91	cargo test -p orch-server --test loop_detection -- --nocapture
     92	```
-    93	
+    93
     94	Closure describes recorded transitions. Unexplored inputs, budget limits and
     95	prune policy can hide exits. The canonical hash ignores volatile fields and
     96	can group states that differ in gameplay.
-    97	
+    97
     98	## Rollout
-    99	
+    99
    100	Use fresh runs. Stores without the transition format marker require a new
    101	run for offline analysis. This release includes no migration and uses the
    102	existing shared proto dependency. Plateau integration, Observatory UI, M6
@@ -371,7 +371,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    131	    pub stalled: bool,
    132	    pub completed_new_window: bool,
    133	}
-   134	
+   134
    135	#[derive(Clone, Debug, PartialEq)]
    136	pub struct StallDetector {
    137	    window_n: u32,
@@ -381,7 +381,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    141	    observations_since_improvement: u64,
    142	    completed_stall_windows: u64,
    143	}
-   144	
+   144
    145	impl StallDetector {
    146	    #[must_use]
    147	    pub const fn new(window_n: u32, epsilon_s: f64) -> Self {
@@ -394,39 +394,39 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    154	            completed_stall_windows: 0,
    155	        }
    156	    }
-   157	
+   157
    158	    #[must_use]
    159	    pub const fn from_knobs(knobs: &PlateauKnobs) -> Self {
    160	        Self::new(knobs.window_n, knobs.epsilon_s)
    161	    }
-   162	
+   162
    163	    #[must_use]
    164	    pub const fn observations(&self) -> u64 {
    165	        self.observations
    166	    }
-   167	
+   167
    168	    #[must_use]
    169	    pub const fn best_score(&self) -> Option<Score> {
    170	        self.best_score
    171	    }
-   172	
+   172
    173	    #[must_use]
    174	    pub const fn observations_since_improvement(&self) -> u64 {
    175	        self.observations_since_improvement
    176	    }
-   177	
+   177
    178	    #[must_use]
    179	    pub const fn completed_stall_windows(&self) -> u64 {
    180	        self.completed_stall_windows
    181	    }
-   182	
+   182
    183	    pub fn reset(&mut self) {
    184	        self.observations = 0;
    185	        self.best_score = None;
    186	        self.observations_since_improvement = 0;
    187	        self.completed_stall_windows = 0;
    188	    }
-   189	
+   189
    190	    /// Reconstructs a detector from checkpointed counters (resume path).
    191	    #[must_use]
    192	    pub const fn restore(
@@ -445,12 +445,12 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    205	            completed_stall_windows,
    206	        }
    207	    }
-   208	
+   208
    209	    pub fn observe(&mut self, score: Score) -> StallObservation {
    210	        self.observations = self.observations.saturating_add(1);
    211	        let observation_index = self.observations - 1;
    212	        let mut improved = false;
-   213	
+   213
    214	        match self.best_score {
    215	            Some(best_score) if score.get() > best_score.get() + self.epsilon_s => {
    216	                self.best_score = Some(score);
@@ -472,7 +472,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    232	                improved = true;
    233	            }
    234	        }
-   235	
+   235
    236	        let completed_new_window = !improved
    237	            && self.window_n > 0
    238	            && self.observations_since_improvement > 0
@@ -480,7 +480,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    240	                .observations_since_improvement
    241	                .is_multiple_of(u64::from(self.window_n));
    242	        let best_score = self.best_score.expect("best score is set after observe");
-   243	
+   243
    244	        StallObservation {
    245	            observation_index,
    246	            score,
@@ -505,14 +505,14 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    280	    pub l3_override: Option<L3Override>,
    281	    pub l4_rebin: Option<L4Rebin>,
    282	}
-   283	
+   283
    284	#[derive(Clone, Debug, PartialEq)]
    285	pub struct EscalationLadder {
    286	    knobs: EscalationKnobs,
    287	    level: EscalationLevel,
    288	    feature_map_version: u32,
    289	}
-   290	
+   290
    291	impl EscalationLadder {
    292	    #[must_use]
    293	    pub const fn new(knobs: EscalationKnobs) -> Self {
@@ -522,12 +522,12 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    297	            feature_map_version: 0,
    298	        }
    299	    }
-   300	
+   300
    301	    #[must_use]
    302	    pub const fn from_knobs(knobs: &PlateauKnobs) -> Self {
    303	        Self::new(knobs.ladder)
    304	    }
-   305	
+   305
    306	    /// Reconstructs a ladder from a checkpointed level and feature-map
    307	    /// version (resume path).
    308	    #[must_use]
@@ -542,17 +542,17 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    317	            feature_map_version,
    318	        }
    319	    }
-   320	
+   320
    321	    #[must_use]
    322	    pub const fn level(&self) -> EscalationLevel {
    323	        self.level
    324	    }
-   325	
+   325
    326	    #[must_use]
    327	    pub const fn feature_map_version(&self) -> u32 {
    328	        self.feature_map_version
    329	    }
-   330	
+   330
    331	    #[must_use]
    332	    pub fn snapshot(&self) -> EscalationSnapshot {
    333	        EscalationSnapshot {
@@ -583,11 +583,11 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    358	            }),
    359	        }
    360	    }
-   361	
+   361
    362	    pub fn reset_for_improvement(&mut self) {
    363	        self.level = EscalationLevel::L0;
    364	    }
-   365	
+   365
    366	    pub fn apply_stall_observation(&mut self, observation: StallObservation) -> EscalationSnapshot {
    367	        if observation.improved {
    368	            self.reset_for_improvement();
@@ -596,13 +596,13 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    371	        }
    372	        self.snapshot()
    373	    }
-   374	
+   374
    375	    pub fn advance_one_stall_window(&mut self) -> EscalationSnapshot {
    376	        let next = self.level.get().saturating_add(1);
    377	        self.set_level(EscalationLevel::from_capped_u32(next));
    378	        self.snapshot()
    379	    }
-   380	
+   380
    381	    pub fn set_completed_stall_windows(
    382	        &mut self,
    383	        completed_stall_windows: u64,
@@ -612,7 +612,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    387	        self.set_level(level);
    388	        self.snapshot()
    389	    }
-   390	
+   390
    391	    fn set_level(&mut self, requested: EscalationLevel) {
    392	        let next = self.level.max(requested.min(self.knobs.max_level));
    393	        if self.level < EscalationLevel::L4 && next >= EscalationLevel::L4 {
@@ -621,7 +621,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    396	        self.level = next;
    397	    }
    398	}
-   399	
+   399
    400	#[cfg(test)]
 ```
 
@@ -635,10 +635,10 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    769	    ) -> ClientResult<()> {
    770	        self.ckpt_generation = Some(generation);
    771	        self.checkpointed_batch_seq = checkpoint.batch_seq;
-   772	
+   772
    773	        // Step 2: replay the WAL.
    774	        let intents = self.load_wal_entries(&checkpoint).await?;
-   775	
+   775
    776	        // Step 3: rebuild the tree from QueryNodes (adopt ALL committed
    777	        // nodes; ids are dense, CREATED_AT order == id order) and recompute
    778	        // the id counter from the store.
@@ -666,19 +666,19 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    800	                "checkpoint exists but the store has no root node",
    801	            ));
    802	        }
-   803	
+   803
    804	        let mut decoded: Vec<(NodeMeta, OrchNodeAttrsV1)> = Vec::with_capacity(nodes.len());
    805	        for node in nodes {
    806	            let attrs = decode_node_attrs(&node.attrs)?;
    807	            decoded.push((node, attrs));
    808	        }
-   809	
+   809
    810	        let weights: BTreeMap<NodeId, FrontierEntry> = checkpoint
    811	            .frontier
    812	            .iter()
    813	            .map(|entry| (entry.node, *entry))
    814	            .collect();
-   815	
+   815
    816	        // Tree rebuild with dense id verification.
    817	        let root_payload = payload_from_store(&decoded[0].0, &decoded[0].1);
    818	        let mut tree = Tree::from_root(root_payload);
@@ -705,7 +705,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    839	                ));
    840	            }
    841	        }
-   842	
+   842
    843	        // Statuses, weights, mirrors, frontier membership.
    844	        let mut frontier = Frontier::new();
    845	        let mut mirror = CellMirror::from_sorted_counts(checkpoint.cell_mirror.clone());
@@ -716,7 +716,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    850	        let checkpoint_seen: BTreeSet<_> = checkpoint.seen.iter().map(|(hash, _)| *hash).collect();
    851	        let mut post_checkpoint = Vec::new();
    852	        let mut streaks = Vec::new();
-   853	
+   853
    854	        for (meta, attrs) in &decoded {
    855	            let id = meta.node_id;
    856	            // Post-checkpoint nodes: catch the mirrors up from their attrs.
@@ -777,7 +777,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    911	            }
    912	        }
    913	        self.goal_nodes.sort_unstable();
-   914	
+   914
    915	        // Step 5: RestoreArchive + seq assert + ReplayCommits over the
    916	        // post-checkpoint committed nodes.
    917	        let scorer = self.scorer.clone();
@@ -805,12 +805,12 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    939	        // which the scorer contract guarantees and the fakes implement.
    940	        self.pending_scorer_commits = post_checkpoint;
    941	        self.replay_pending_commits().await?;
-   942	
+   942
    943	        // Step 6: synth fingerprint assert (bring-up already ran).
    944	        if checkpoint.synth_config_fingerprint != [0u8; 32] {
    945	            self.fingerprint = Some(ConfigFingerprint::new(checkpoint.synth_config_fingerprint));
    946	        }
-   947	
+   947
    948	        // Step 7: queue WAL replays; batch_seq advances past the checkpoint
    949	        // and every replayed seq (fresh batches never reuse a replayed
    950	        // client_batch_id).
@@ -829,7 +829,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    963	            .first()
    964	            .map_or(checkpoint.batch_seq, |intent| intent.seq);
    965	        self.replay_queue = intents.into();
-   966	
+   966
    967	        self.expansions = checkpoint.expansions;
    968	        self.guest_instructions_used = checkpoint.budgets_used.guest_instructions;
    969	        self.best_score = checkpoint.plateau.best_score;
@@ -856,7 +856,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    990	        };
    991	        Ok(())
    992	    }
-   993	
+   993
    994	    /// Loads surviving WAL entries.
    995	    ///
    996	    /// Entries at or above `checkpoint.batch_seq` are the replayable window
@@ -878,7 +878,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1339	        let mut selection = self.cfg.config.selection.clone();
   1340	        selection.temperature *= snapshot.temp_factor;
   1341	        let backtrack = snapshot.l3_override.map(|l3| l3.backtrack);
-  1342	
+  1342
   1343	        let mut rng = DeterministicRng::selection(self.cfg.config.seed, self.batch_seq);
   1344	        self.policy.set_total_expansions(self.expansions);
   1345	        let choice = {
@@ -901,7 +901,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1362	                }
   1363	            }
   1364	        };
-  1365	
+  1365
   1366	        let base_len = f64::from(self.cfg.config.burst.base_burst_len_frames);
   1367	        let length_hint = (base_len * snapshot.burst_len_factor)
   1368	            .min(f64::from(self.cfg.config.burst.max_burst_len_frames.max(1)))
@@ -910,7 +910,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1371	            .l3_override
   1372	            .map(|l3| format!("generator_mix:\n  macro: {}\n", l3.macro_weight_hot).into_bytes())
   1373	            .unwrap_or_default();
-  1374	
+  1374
   1375	        Ok(Some(ExpansionIntent {
   1376	            seq: self.batch_seq,
   1377	            node: choice.selected,
@@ -924,7 +924,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1385	            client_batch_id: format!("b{}", self.batch_seq),
   1386	        }))
   1387	    }
-  1388	
+  1388
 ```
 
 ### crates/orch-server/src/experiment.rs (1750–1802)
@@ -934,12 +934,12 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1751	                events::node_pruned_payload(done.parent, PruneReason::FrontierEvict, None),
   1752	            );
   1753	        }
-  1754	
+  1754
   1755	        self.replay_pending_commits().await?;
   1756	        transition
   1757	            .seal(&self.store, &self.retry, self.ckpt_generation)
   1758	            .await?;
-  1759	
+  1759
   1760	        self.expansions += 1;
   1761	        self.commits_since_checkpoint += 1;
   1762	        self.emitter.emit(
@@ -952,7 +952,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1769	                discarded_count,
   1770	            ),
   1771	        );
-  1772	
+  1772
   1773	        // Plateau observation on the batch's best committed score (or the
   1774	        // parent's when nothing committed — still an observation).
   1775	        let observed = best_committed
@@ -961,7 +961,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1778	        let observed_node = best_committed.map_or(done.parent, |(node, _)| node);
   1779	        self.observe_score(observed_node, observed);
   1780	        self.maybe_rebin().await?;
-  1781	
+  1781
   1782	        if let Some(goal) = outcome.goal_node {
   1783	            if !self.goal_nodes.contains(&goal) {
   1784	                self.goal_nodes.push(goal);
@@ -981,7 +981,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1798	        }
   1799	        Ok(None)
   1800	    }
-  1801	
+  1801
   1802	    /// Re-dispatches a surviving WAL intent. The WAL entry already exists;
 ```
 
@@ -995,7 +995,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1892	            )
   1893	            .await?
   1894	        };
-  1895	
+  1895
   1896	        self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
   1897	        self.ensure_checkpoint_owner("node-commit").await?;
   1898	        let mut transition = BatchCapture::load(
@@ -1010,7 +1010,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1907	                .map(|(job, result)| (job.job_idx, result.state_hash)),
   1908	        )
   1909	        .await?;
-  1910	
+  1910
   1911	        for (&index, observation) in transition.observations() {
   1912	            if observation.saw_unresolved {
   1913	                self.emit_duplicate_transition(&done, index, observation.state_hash, None);
@@ -1019,7 +1019,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1916	                self.emit_duplicate_transition(&done, index, observation.state_hash, Some(matched));
   1917	            }
   1918	        }
-  1919	
+  1919
   1920	        let rules = CommitRules::from_config(&self.cfg.config);
   1921	        let parent = done.parent;
   1922	        let parent_score_value = parent_score(&self.commit_state, parent);
@@ -1029,7 +1029,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1926	        let mut best_committed: Option<(NodeId, f64)> = None;
   1927	        let mut goal_node: Option<NodeId> = None;
   1928	        let mut all_duplicate = !scorable.is_empty();
-  1929	
+  1929
   1930	        for (index, (job, result)) in scorable.iter().zip(&results).enumerate() {
   1931	            if index > 0 && index == scorable.len() / 2 {
   1932	                self.crash_check(CrashPoint::MidBatchCommit)?;
@@ -1037,7 +1037,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1934	            let capture = job.capture.as_ref().expect("scorable");
   1935	            let hash = result.state_hash;
   1936	            let cell = result.novelty_detail.cell_key;
-  1937	
+  1937
   1938	            // Adoption: this exact child row already exists (same parent,
   1939	            // same producing burst, same state hash).
   1940	            if let Some(&existing) = self.node_bursts.get(&(parent, job.burst.burst.burst_id)) {
@@ -1065,7 +1065,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1962	                    continue;
   1963	                }
   1964	            }
-  1965	
+  1965
   1966	            let prune = result.prune || job.verdict == JobVerdict::GuestHang;
   1967	            let duplicate = self.commit_state.seen.get(hash).is_some();
   1968	            let novelty =
@@ -1081,7 +1081,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   1978	                result.stage,
   1979	                capture.frame_counter,
   1980	            );
-  1981	
+  1981
   1982	            if prune {
   1983	                all_duplicate = false;
   1984	                match rules.prune_action {
@@ -1110,7 +1110,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2167	                events::node_pruned_payload(parent, PruneReason::FrontierEvict, None),
   2168	            );
   2169	        }
-  2170	
+  2170
   2171	        self.replay_pending_commits().await?;
   2172	        transition
   2173	            .seal(&self.store, &self.retry, self.ckpt_generation)
@@ -1128,7 +1128,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2185	        let observed_node = best_committed.map_or(parent, |(node, _)| node);
   2186	        self.observe_score(observed_node, observed);
   2187	        self.maybe_rebin().await?;
-  2188	
+  2188
   2189	        if let Some(goal) = goal_node {
   2190	            if !self.goal_nodes.contains(&goal) {
   2191	                self.goal_nodes.push(goal);
@@ -1148,7 +1148,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2205	        }
   2206	        Ok(None)
   2207	    }
-  2208	
+  2208
   2209	    fn register_committed_child(
   2210	        &mut self,
   2211	        node_id: NodeId,
@@ -1172,7 +1172,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2229	            }
   2230	        }
   2231	    }
-  2232	
+  2232
   2233	    fn observe_score(&mut self, node: NodeId, score_value: f64) {
   2234	        let ts = self.expansions;
   2235	        let previous_best = self.best_score;
@@ -1215,7 +1215,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2272	            );
   2273	        }
   2274	    }
-  2275	
+  2275
   2276	    /// L4 re-bin: recompile the coarsened map, reload it on the scorer with
   2277	    /// `rebin = true`, and reset the selection-side cell mirror. One-way
   2278	    /// within an experiment; SeenMap persists; the version rides the
@@ -1249,7 +1249,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2434	        }
   2435	        Ok(())
   2436	    }
-  2437	
+  2437
   2438	    fn emit_duplicate_transition(
   2439	        &mut self,
   2440	        done: &BatchResult,
@@ -1270,7 +1270,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2455	            ),
   2456	        );
   2457	    }
-  2458	
+  2458
 ```
 
 ### crates/orch-server/src/experiment.rs (2514–2552)
@@ -1281,7 +1281,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2516	            .front()
   2517	            .map_or(self.batch_seq, |intent| intent.seq)
   2518	    }
-  2519	
+  2519
   2520	    async fn maybe_checkpoint(&mut self) -> ClientResult<()> {
   2521	        let cadence = &self.cfg.config.checkpoint;
   2522	        let due_commits =
@@ -1294,7 +1294,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2529	        }
   2530	        Ok(())
   2531	    }
-  2532	
+  2532
   2533	    async fn checkpoint(&mut self) -> ClientResult<()> {
   2534	        // Lockstep: the C stage scores serially in this task, so there are
   2535	        // no in-flight ScoreBatch calls here by construction (drain happened
@@ -1342,7 +1342,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2657	            });
   2658	        }
   2659	        let seen = self.commit_state.seen.sorted_entries();
-  2660	
+  2660
   2661	        let knobs = PlateauKnobs::from_plateau_config(&self.cfg.config.plateau);
   2662	        Ok(CheckpointV1 {
   2663	            version: orch_checkpoint::CHECKPOINT_VERSION,
@@ -1402,7 +1402,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
   2717	        })
   2718	    }
   2719	}
-  2720	
+  2720
   2721	// ── helpers ─────────────────────────────────────────────────────────────────
 ```
 
@@ -1417,7 +1417,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     29	    pub version: u8,
     30	    pub experiment_id: String,
     31	}
-    32	
+    32
     33	#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     34	pub(crate) struct TransitionBatchV1 {
     35	    pub version: u8,
@@ -1427,14 +1427,14 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     39	    pub observations: BTreeMap<u32, DuplicateObservation>,
     40	    pub sealed: bool,
     41	}
-    42	
+    42
     43	#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     44	pub(crate) struct DuplicateObservation {
     45	    pub state_hash: StateHash,
     46	    pub matched: Option<NodeId>,
     47	    pub saw_unresolved: bool,
     48	}
-    49	
+    49
     50	#[derive(Debug, PartialEq, Eq)]
 ```
 
@@ -1446,11 +1446,11 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    393	            .as_ref()
    394	            .map_or(&self.empty.observations, |(batch, _)| &batch.observations)
    395	    }
-   396	
+   396
    397	    pub fn verify(&self, index: u32, hash: StateHash) -> ClientResult<()> {
    398	        verify_observation(self.observations(), index, hash).map_err(write_error)
    399	    }
-   400	
+   400
    401	    pub async fn record(
    402	        &mut self,
    403	        store: &impl AsyncStore,
@@ -1488,7 +1488,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    435	        }
    436	        Ok(projections)
    437	    }
-   438	
+   438
    439	    pub async fn seal(
    440	        &mut self,
    441	        store: &impl AsyncStore,
@@ -1516,7 +1516,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     71	    /// quantile of frontier depths) get a `kappa * novelty` priority bonus.
     72	    pub backtrack: Option<BacktrackKnobs>,
     73	}
-    74	
+    74
     75	impl<'a> PolicyContext<'a> {
     76	    #[must_use]
     77	    pub const fn new(
@@ -1535,14 +1535,14 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     90	            backtrack: None,
     91	        }
     92	    }
-    93	
+    93
     94	    /// Applies the L3 backtrack bonus during candidate scoring.
     95	    #[must_use]
     96	    pub const fn with_backtrack(mut self, backtrack: Option<BacktrackKnobs>) -> Self {
     97	        self.backtrack = backtrack;
     98	        self
     99	    }
-   100	
+   100
    101	    pub fn candidate_snapshots(&self) -> PolicyResult<Vec<CandidateSnapshot>> {
    102	        candidate_snapshots(self)
 ```
@@ -1555,7 +1555,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    210	            .expect("frontier candidates exist in tree");
    211	        let novelty = context.mirror.novelty(record.cell);
    212	        ensure_finite("candidate.novelty", novelty)?;
-   213	
+   213
    214	        let terms = PriorityTerms::new(
    215	            normalized_scores[index],
    216	            novelty,
@@ -1582,7 +1582,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    237	            priority_terms: terms,
    238	        });
    239	    }
-   240	
+   240
    241	    Ok(snapshots)
 ```
 
@@ -1596,12 +1596,12 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     77	) -> PolicyResult<f64> {
     78	    validate_ucb_c(ucb_c)?;
     79	    ensure_finite("candidate.priority", candidate.priority)?;
-    80	
+    80
     81	    let effective_total = total_expansions.max(2) as f64;
     82	    let visit_denominator = u64::from(candidate.visits).saturating_add(1) as f64;
     83	    let exploration = ucb_c * libm::sqrt(libm::log(effective_total) / visit_denominator);
     84	    ensure_finite("ucb.exploration", exploration)?;
-    85	
+    85
     86	    let value = candidate.priority + exploration;
     87	    ensure_finite("ucb.value", value)?;
     88	    Ok(value)
@@ -1614,9 +1614,9 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    156	        }
    157	    }
    158	}
-   159	
+   159
    160	impl std::error::Error for CheckpointError {}
-   161	
+   161
    162	pub fn encode_checkpoint(checkpoint: &CheckpointV1) -> Result<Vec<u8>, CheckpointError> {
    163	    if checkpoint.version != CHECKPOINT_VERSION {
    164	        return Err(CheckpointError::Encode(format!(
@@ -1627,7 +1627,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
    169	    validate_sorted(checkpoint).map_err(CheckpointError::Encode)?;
    170	    postcard::to_allocvec(checkpoint).map_err(|error| CheckpointError::Encode(error.to_string()))
    171	}
-   172	
+   172
    173	/// Decodes and verifies version + experiment id + config hash.
    174	pub fn decode_checkpoint(
    175	    bytes: &[u8],
@@ -1663,7 +1663,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
 ```text
     64	async fn ladder_unsticks_the_corridor_and_the_control_fails_the_budget() {
     65	    let seed = 0x001A_DDE4;
-    66	
+    66
     67	    // Both arms share the budget; the assertion is the *relative* gap, not
     68	    // a co-tuned cliff (review finding): the ladder run must reach the goal
     69	    // inside the budget the control exhausts, with clear headroom.
@@ -1673,7 +1673,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     73	        ExperimentState::GoalReached,
     74	        "max_level=0 control must fail the budget: {control:?}"
     75	    );
-    76	
+    76
     77	    let (ladder, sink) = run_corridor(seed, 4).await;
     78	    assert_eq!(
     79	        ladder.state,
@@ -1689,7 +1689,7 @@ Workspace gates from CI: cargo fmt --all -- --check; cargo clippy --workspace --
     89	        "ladder must clear the budget with headroom: {} of {budget}",
     90	        ladder.expansions
     91	    );
-    92	
+    92
     93	    // Escalation assertions (review finding: `contains(&1)` alone was
     94	    // weaker than the claimed L0 -> L1 -> ... path). Levels reset to L0 on
     95	    // improvement, so the raw sequence legitimately restarts; within a

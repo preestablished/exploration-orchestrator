@@ -242,13 +242,13 @@ pub fn load_graph<S: SnapshotStoreClient>(
                 LoopAnalysisError::Malformed(format!("batch {seq}: {message}"))
             }
             DecodeError::Version => LoopAnalysisError::Malformed(format!(
-                "batch {seq}: unsupported transition metadata version"
+                "batch {seq}: unsupported transition format; start a fresh run"
             )),
         })?;
         if !nodes.contains_key(&batch.parent) {
             return Err(LoopAnalysisError::DanglingEndpoint(batch.parent));
         }
-        if batch.sealed {
+        if batch.summary.is_some() {
             coverage.sealed_batch_count += 1;
         } else {
             coverage.unsealed_batches.push(seq);

@@ -1,5 +1,9 @@
 # Independent plan reviews
 
+The archived packets in this checkout have trailing whitespace removed to pass
+the committed-diff gate. The transport digests refer to the original bytes in
+plan commit `ae9e52c`.
+
 Fable and Astra independently reviewed snapshot `5253e22ed4d94168caaf5c8ce04656bd32c371de5b370c990b147fc41b48b842`. Source verification used `36263da`.
 
 | Finding | Decision | Verified source and plan disposition |

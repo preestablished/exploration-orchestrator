@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use orch_clients::{
+    input_synth::BurstId,
     snapshot_store::{
         GetMetadataRequest, MetadataExpectation, MetadataGeneration, MetadataKey,
         PutMetadataRequest,
@@ -10,8 +11,9 @@ use orch_clients::{
     ClientError, ClientErrorKind, ClientResult,
 };
 use orch_core::{
+    commit::ChildCommit,
     runtime_reasons::{REASON_CAS_OWNERSHIP_LOST, REASON_TRANSITION_LOG_WRITE_FAILED},
-    types::{NodeId, StateHash},
+    types::{CellKey, CommitDisposition, DiscardReason, NodeId, Novelty, Score, StateHash},
 };
 use orch_sched::{
     ports::AsyncStore,
@@ -19,25 +21,69 @@ use orch_sched::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub(crate) const TRANSITION_FORMAT_VERSION: u8 = 1;
+pub(crate) const TRANSITION_FORMAT_VERSION: u8 = 2;
 const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_KEY_BYTES: usize = 512;
 const MAX_JOBS: u32 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TransitionFormatV1 {
+pub(crate) struct TransitionFormatV2 {
     pub version: u8,
     pub experiment_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TransitionBatchV1 {
+pub(crate) struct TransitionBatchV2 {
     pub version: u8,
     pub experiment_id: String,
     pub batch_seq: u64,
     pub parent: NodeId,
     pub observations: BTreeMap<u32, DuplicateObservation>,
-    pub sealed: bool,
+    pub decisions: Option<Vec<Option<SlotDecision>>>,
+    pub summary: Option<SealedLoopBatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SlotDecision {
+    pub commit: ChildCommit,
+    pub burst: BurstId,
+    pub hash: StateHash,
+    pub cell: CellKey,
+    pub score_bits: u64,
+    pub novelty_bits: u64,
+    pub goal: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SealedSlot {
+    Retained {
+        node: NodeId,
+        hash: StateHash,
+        burst: BurstId,
+        live: bool,
+    },
+    Resolved {
+        node: NodeId,
+        hash: StateHash,
+    },
+    Unresolved,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SealedLoopBatch {
+    pub slots: Vec<SealedSlot>,
+    pub observed_node: NodeId,
+    pub score_bits: u64,
+    pub raw_goal: bool,
+}
+
+pub(crate) struct SealFacts {
+    pub expected: usize,
+    pub retained: BTreeMap<u32, SealedSlot>,
+    pub observed_node: NodeId,
+    pub score_bits: u64,
+    pub raw_goal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +115,9 @@ pub(crate) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T,
 pub(crate) fn decode_format(
     bytes: &[u8],
     experiment: &str,
-) -> Result<TransitionFormatV1, DecodeError> {
-    let marker: TransitionFormatV1 = decode(bytes)?;
+) -> Result<TransitionFormatV2, DecodeError> {
+    check_version(bytes)?;
+    let marker: TransitionFormatV2 = decode(bytes)?;
     check_header(marker.version, &marker.experiment_id, experiment)?;
     Ok(marker)
 }
@@ -79,8 +126,9 @@ pub(crate) fn decode_batch(
     bytes: &[u8],
     experiment: &str,
     seq: u64,
-) -> Result<TransitionBatchV1, DecodeError> {
-    let batch: TransitionBatchV1 = decode(bytes)?;
+) -> Result<TransitionBatchV2, DecodeError> {
+    check_version(bytes)?;
+    let batch: TransitionBatchV2 = decode(bytes)?;
     check_header(batch.version, &batch.experiment_id, experiment)?;
     if batch.batch_seq != seq {
         return Err(DecodeError::Malformed("transition batch sequence mismatch"));
@@ -101,7 +149,48 @@ pub(crate) fn decode_batch(
             "unmatched transition missing unresolved history",
         ));
     }
+    if let Some(decisions) = &batch.decisions {
+        if decisions.len() > MAX_JOBS as usize
+            || decisions.iter().flatten().any(|decision| {
+                let commit = &decision.commit;
+                let retained = matches!(
+                    commit.disposition,
+                    CommitDisposition::Keep | CommitDisposition::PrunedExhausted
+                );
+                retained != commit.node_id.is_some()
+                    || (commit.disposition != CommitDisposition::Discard(DiscardReason::Duplicate)
+                        && commit.duplicate_route.is_some())
+                    || Score::new(f64::from_bits(decision.score_bits)).is_err()
+                    || Novelty::new(f64::from_bits(decision.novelty_bits)).is_err()
+            })
+        {
+            return Err(DecodeError::Malformed("invalid transition decisions"));
+        }
+    }
+    if let Some(summary) = &batch.summary {
+        if summary.slots.len() > MAX_JOBS as usize
+            || batch
+                .decisions
+                .as_ref()
+                .is_some_and(|decisions| decisions.len() != summary.slots.len())
+            || batch
+                .observations
+                .keys()
+                .any(|&index| index as usize >= summary.slots.len())
+            || Score::new(f64::from_bits(summary.score_bits)).is_err()
+        {
+            return Err(DecodeError::Malformed("invalid first-seal summary"));
+        }
+    }
     Ok(batch)
+}
+
+fn check_version(bytes: &[u8]) -> Result<(), DecodeError> {
+    match bytes.first() {
+        Some(&TRANSITION_FORMAT_VERSION) => Ok(()),
+        Some(_) => Err(DecodeError::Version),
+        None => Err(DecodeError::Malformed("invalid transition metadata")),
+    }
 }
 
 fn check_header(version: u8, experiment_id: &str, expected: &str) -> Result<(), DecodeError> {
@@ -146,7 +235,7 @@ fn decode_error(error: DecodeError) -> ClientError {
     match error {
         DecodeError::Malformed(message) => corrupt(message),
         DecodeError::Scope => corrupt("transition metadata experiment mismatch"),
-        DecodeError::Version => corrupt("unsupported transition metadata version"),
+        DecodeError::Version => corrupt("unsupported transition format; start a fresh run"),
     }
 }
 
@@ -312,7 +401,7 @@ pub(crate) async fn write_format(
     retry: &RetryPolicy,
     experiment: &str,
 ) -> ClientResult<()> {
-    let marker = TransitionFormatV1 {
+    let marker = TransitionFormatV2 {
         version: TRANSITION_FORMAT_VERSION,
         experiment_id: experiment.to_owned(),
     };
@@ -337,8 +426,8 @@ pub(crate) async fn write_format(
 
 pub(crate) struct BatchCapture {
     key: MetadataKey,
-    empty: TransitionBatchV1,
-    stored: Stored<TransitionBatchV1>,
+    empty: TransitionBatchV2,
+    stored: Stored<TransitionBatchV2>,
     scorable_hashes: BTreeMap<u32, StateHash>,
 }
 
@@ -361,13 +450,14 @@ impl BatchCapture {
             .map_err(write_error)?;
         let mut capture = Self {
             key,
-            empty: TransitionBatchV1 {
+            empty: TransitionBatchV2 {
                 experiment_id: experiment.to_owned(),
                 version: TRANSITION_FORMAT_VERSION,
                 batch_seq: seq,
                 parent,
                 observations: BTreeMap::new(),
-                sealed: false,
+                decisions: None,
+                summary: None,
             },
             stored: None,
             scorable_hashes,
@@ -376,7 +466,7 @@ impl BatchCapture {
         Ok(capture)
     }
 
-    fn decode(&self, bytes: &[u8]) -> ClientResult<TransitionBatchV1> {
+    fn decode(&self, bytes: &[u8]) -> ClientResult<TransitionBatchV2> {
         let batch = decode_batch(bytes, &self.empty.experiment_id, self.empty.batch_seq)
             .map_err(decode_error)?;
         if batch.parent != self.empty.parent {
@@ -436,17 +526,87 @@ impl BatchCapture {
         Ok(projections)
     }
 
+    pub fn decisions(&self) -> Option<&[Option<SlotDecision>]> {
+        self.stored.as_ref()?.0.decisions.as_deref()
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.stored
+            .as_ref()
+            .is_some_and(|(batch, _)| batch.summary.is_some())
+    }
+
+    pub async fn stage(
+        &mut self,
+        store: &impl AsyncStore,
+        retry: &RetryPolicy,
+        owner: Option<MetadataGeneration>,
+        decisions: Vec<Option<SlotDecision>>,
+    ) -> ClientResult<()> {
+        self.merge(store, retry, owner, |batch| match &batch.decisions {
+            Some(existing) if *existing == decisions => Ok(()),
+            None if batch.summary.is_none() => {
+                batch.decisions = Some(decisions.clone());
+                Ok(())
+            }
+            _ => Err(corrupt("transition decisions changed")),
+        })
+        .await
+    }
+
     pub async fn seal(
         &mut self,
         store: &impl AsyncStore,
         retry: &RetryPolicy,
         owner: Option<MetadataGeneration>,
-    ) -> ClientResult<()> {
+        facts: SealFacts,
+    ) -> ClientResult<SealedLoopBatch> {
+        let scorable = self.scorable_hashes.clone();
         self.merge(store, retry, owner, |batch| {
-            batch.sealed = true;
+            if batch.summary.is_some() {
+                return Ok(());
+            }
+            if facts.expected > MAX_JOBS as usize
+                || batch
+                    .observations
+                    .keys()
+                    .any(|&index| index as usize >= facts.expected)
+            {
+                return Err(corrupt("invalid first-seal slot count"));
+            }
+            let slots = (0..facts.expected as u32)
+                .map(|index| {
+                    if let Some(&slot) = facts.retained.get(&index) {
+                        return slot;
+                    }
+                    match batch.observations.get(&index) {
+                        Some(observation) if scorable.contains_key(&index) => {
+                            match observation.matched {
+                                Some(node) => SealedSlot::Resolved {
+                                    node,
+                                    hash: observation.state_hash,
+                                },
+                                None => SealedSlot::Unresolved,
+                            }
+                        }
+                        _ => SealedSlot::Other,
+                    }
+                })
+                .collect();
+            batch.summary = Some(SealedLoopBatch {
+                slots,
+                observed_node: facts.observed_node,
+                score_bits: facts.score_bits,
+                raw_goal: facts.raw_goal,
+            });
             Ok(())
         })
-        .await
+        .await?;
+        Ok(self
+            .stored
+            .as_ref()
+            .and_then(|(batch, _)| batch.summary.clone())
+            .expect("confirmed seal"))
     }
 
     async fn merge(
@@ -454,7 +614,7 @@ impl BatchCapture {
         store: &impl AsyncStore,
         retry: &RetryPolicy,
         owner: Option<MetadataGeneration>,
-        change: impl Fn(&mut TransitionBatchV1) -> ClientResult<()>,
+        change: impl Fn(&mut TransitionBatchV2) -> ClientResult<()>,
     ) -> ClientResult<()> {
         let ledger = Ledger {
             store,
@@ -504,14 +664,20 @@ mod tests {
     use orch_fakes::snapshot_store::InMemorySnapshotStore;
     use orch_sched::ports::SyncAdapter;
 
-    fn batch(experiment: &str) -> TransitionBatchV1 {
-        TransitionBatchV1 {
+    fn batch(experiment: &str) -> TransitionBatchV2 {
+        TransitionBatchV2 {
             version: TRANSITION_FORMAT_VERSION,
             experiment_id: experiment.into(),
             batch_seq: u64::MAX,
             parent: NodeId::new(u64::MAX),
             observations: BTreeMap::new(),
-            sealed: true,
+            decisions: None,
+            summary: Some(SealedLoopBatch {
+                slots: vec![SealedSlot::Other; MAX_JOBS as usize],
+                observed_node: NodeId::ROOT,
+                score_bits: 0,
+                raw_goal: false,
+            }),
         }
     }
 
@@ -569,9 +735,9 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(decode_batch(&trailing, "example", u64::MAX).is_err());
-        value.version = 2;
+        value.version = 3;
         assert!(decode_batch(&encode(&value), "example", u64::MAX).is_err());
-        value.version = 1;
+        value.version = TRANSITION_FORMAT_VERSION;
         let mut observation = DuplicateObservation {
             state_hash: StateHash::new([1; 32]),
             matched: None,
@@ -600,7 +766,8 @@ mod tests {
             batch.batch_seq,
             batch.parent,
             vec![(1u32, obs), (1u32, obs)],
-            batch.sealed,
+            batch.decisions,
+            batch.summary,
         ));
         assert!(matches!(
             decode_batch(&bytes, "example", u64::MAX),
@@ -625,12 +792,26 @@ mod tests {
             .await
             .unwrap()
             .generation;
-        let mut first = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [])
-            .await
-            .unwrap();
-        let mut second = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [])
-            .await
-            .unwrap();
+        let mut first = BatchCapture::load(
+            &store,
+            &retry,
+            "example",
+            0,
+            NodeId::ROOT,
+            [(0, StateHash::new([1; 32]))],
+        )
+        .await
+        .unwrap();
+        let mut second = BatchCapture::load(
+            &store,
+            &retry,
+            "example",
+            0,
+            NodeId::ROOT,
+            [(0, StateHash::new([1; 32]))],
+        )
+        .await
+        .unwrap();
         let hash = StateHash::new([1; 32]);
         assert_eq!(
             first
@@ -639,7 +820,22 @@ mod tests {
                 .unwrap(),
             [None]
         );
-        first.seal(&store, &retry, Some(owner)).await.unwrap();
+        let summary = first
+            .seal(
+                &store,
+                &retry,
+                Some(owner),
+                SealFacts {
+                    expected: 1,
+                    retained: BTreeMap::new(),
+                    observed_node: NodeId::ROOT,
+                    score_bits: 0,
+                    raw_goal: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.slots, [SealedSlot::Unresolved]);
         assert_eq!(
             second
                 .record(&store, &retry, Some(owner), 0, hash, Some(NodeId::ROOT))
@@ -654,7 +850,7 @@ mod tests {
             .is_empty());
         assert!(second.verify(0, StateHash::new([2; 32])).is_err());
         let batch = &second.stored.unwrap().0;
-        assert!(batch.sealed);
+        assert_eq!(batch.summary, Some(summary));
         assert_eq!(
             batch.observations[&0],
             DuplicateObservation {

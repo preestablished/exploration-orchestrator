@@ -307,7 +307,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     29	    pub version: u8,
     30	    pub experiment_id: String,
     31	}
-    32	
+    32
     33	#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     34	pub(crate) struct TransitionBatchV1 {
     35	    pub version: u8,
@@ -317,14 +317,14 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     39	    pub observations: BTreeMap<u32, DuplicateObservation>,
     40	    pub sealed: bool,
     41	}
-    42	
+    42
     43	#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     44	pub(crate) struct DuplicateObservation {
     45	    pub state_hash: StateHash,
     46	    pub matched: Option<NodeId>,
     47	    pub saw_unresolved: bool,
     48	}
-    49	
+    49
     50	#[derive(Debug, PartialEq, Eq)]
 ```
 
@@ -336,11 +336,11 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    393	            .as_ref()
    394	            .map_or(&self.empty.observations, |(batch, _)| &batch.observations)
    395	    }
-   396	
+   396
    397	    pub fn verify(&self, index: u32, hash: StateHash) -> ClientResult<()> {
    398	        verify_observation(self.observations(), index, hash).map_err(write_error)
    399	    }
-   400	
+   400
    401	    pub async fn record(
    402	        &mut self,
    403	        store: &impl AsyncStore,
@@ -378,7 +378,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    435	        }
    436	        Ok(projections)
    437	    }
-   438	
+   438
    439	    pub async fn seal(
    440	        &mut self,
    441	        store: &impl AsyncStore,
@@ -406,7 +406,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     71	    /// quantile of frontier depths) get a `kappa * novelty` priority bonus.
     72	    pub backtrack: Option<BacktrackKnobs>,
     73	}
-    74	
+    74
     75	impl<'a> PolicyContext<'a> {
     76	    #[must_use]
     77	    pub const fn new(
@@ -425,14 +425,14 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     90	            backtrack: None,
     91	        }
     92	    }
-    93	
+    93
     94	    /// Applies the L3 backtrack bonus during candidate scoring.
     95	    #[must_use]
     96	    pub const fn with_backtrack(mut self, backtrack: Option<BacktrackKnobs>) -> Self {
     97	        self.backtrack = backtrack;
     98	        self
     99	    }
-   100	
+   100
    101	    pub fn candidate_snapshots(&self) -> PolicyResult<Vec<CandidateSnapshot>> {
    102	        candidate_snapshots(self)
 ```
@@ -445,7 +445,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    210	            .expect("frontier candidates exist in tree");
    211	        let novelty = context.mirror.novelty(record.cell);
    212	        ensure_finite("candidate.novelty", novelty)?;
-   213	
+   213
    214	        let terms = PriorityTerms::new(
    215	            normalized_scores[index],
    216	            novelty,
@@ -472,7 +472,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    237	            priority_terms: terms,
    238	        });
    239	    }
-   240	
+   240
    241	    Ok(snapshots)
 ```
 
@@ -486,12 +486,12 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     77	) -> PolicyResult<f64> {
     78	    validate_ucb_c(ucb_c)?;
     79	    ensure_finite("candidate.priority", candidate.priority)?;
-    80	
+    80
     81	    let effective_total = total_expansions.max(2) as f64;
     82	    let visit_denominator = u64::from(candidate.visits).saturating_add(1) as f64;
     83	    let exploration = ucb_c * libm::sqrt(libm::log(effective_total) / visit_denominator);
     84	    ensure_finite("ucb.exploration", exploration)?;
-    85	
+    85
     86	    let value = candidate.priority + exploration;
     87	    ensure_finite("ucb.value", value)?;
     88	    Ok(value)
@@ -504,9 +504,9 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    156	        }
    157	    }
    158	}
-   159	
+   159
    160	impl std::error::Error for CheckpointError {}
-   161	
+   161
    162	pub fn encode_checkpoint(checkpoint: &CheckpointV1) -> Result<Vec<u8>, CheckpointError> {
    163	    if checkpoint.version != CHECKPOINT_VERSION {
    164	        return Err(CheckpointError::Encode(format!(
@@ -517,7 +517,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    169	    validate_sorted(checkpoint).map_err(CheckpointError::Encode)?;
    170	    postcard::to_allocvec(checkpoint).map_err(|error| CheckpointError::Encode(error.to_string()))
    171	}
-   172	
+   172
    173	/// Decodes and verifies version + experiment id + config hash.
    174	pub fn decode_checkpoint(
    175	    bytes: &[u8],
@@ -553,7 +553,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
 ```text
     64	async fn ladder_unsticks_the_corridor_and_the_control_fails_the_budget() {
     65	    let seed = 0x001A_DDE4;
-    66	
+    66
     67	    // Both arms share the budget; the assertion is the *relative* gap, not
     68	    // a co-tuned cliff (review finding): the ladder run must reach the goal
     69	    // inside the budget the control exhausts, with clear headroom.
@@ -563,7 +563,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     73	        ExperimentState::GoalReached,
     74	        "max_level=0 control must fail the budget: {control:?}"
     75	    );
-    76	
+    76
     77	    let (ladder, sink) = run_corridor(seed, 4).await;
     78	    assert_eq!(
     79	        ladder.state,
@@ -579,7 +579,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     89	        "ladder must clear the budget with headroom: {} of {budget}",
     90	        ladder.expansions
     91	    );
-    92	
+    92
     93	    // Escalation assertions (review finding: `contains(&1)` alone was
     94	    // weaker than the claimed L0 -> L1 -> ... path). Levels reset to L0 on
     95	    // improvement, so the raw sequence legitimately restarts; within a
@@ -623,12 +623,12 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1751	                events::node_pruned_payload(done.parent, PruneReason::FrontierEvict, None),
   1752	            );
   1753	        }
-  1754	
+  1754
   1755	        self.replay_pending_commits().await?;
   1756	        transition
   1757	            .seal(&self.store, &self.retry, self.ckpt_generation)
   1758	            .await?;
-  1759	
+  1759
   1760	        self.expansions += 1;
   1761	        self.commits_since_checkpoint += 1;
   1762	        self.emitter.emit(
@@ -641,7 +641,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1769	                discarded_count,
   1770	            ),
   1771	        );
-  1772	
+  1772
   1773	        // Plateau observation on the batch's best committed score (or the
   1774	        // parent's when nothing committed — still an observation).
   1775	        let observed = best_committed
@@ -650,7 +650,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1778	        let observed_node = best_committed.map_or(done.parent, |(node, _)| node);
   1779	        self.observe_score(observed_node, observed);
   1780	        self.maybe_rebin().await?;
-  1781	
+  1781
   1782	        if let Some(goal) = outcome.goal_node {
   1783	            if !self.goal_nodes.contains(&goal) {
   1784	                self.goal_nodes.push(goal);
@@ -685,7 +685,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   2167	                events::node_pruned_payload(parent, PruneReason::FrontierEvict, None),
   2168	            );
   2169	        }
-  2170	
+  2170
   2171	        self.replay_pending_commits().await?;
   2172	        transition
   2173	            .seal(&self.store, &self.retry, self.ckpt_generation)
@@ -703,7 +703,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   2185	        let observed_node = best_committed.map_or(parent, |(node, _)| node);
   2186	        self.observe_score(observed_node, observed);
   2187	        self.maybe_rebin().await?;
-  2188	
+  2188
   2189	        if let Some(goal) = goal_node {
   2190	            if !self.goal_nodes.contains(&goal) {
   2191	                self.goal_nodes.push(goal);
@@ -731,7 +731,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   2516	            .front()
   2517	            .map_or(self.batch_seq, |intent| intent.seq)
   2518	    }
-  2519	
+  2519
   2520	    async fn maybe_checkpoint(&mut self) -> ClientResult<()> {
   2521	        let cadence = &self.cfg.config.checkpoint;
   2522	        let due_commits =
@@ -744,7 +744,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   2529	        }
   2530	        Ok(())
   2531	    }
-  2532	
+  2532
   2533	    async fn checkpoint(&mut self) -> ClientResult<()> {
   2534	        // Lockstep: the C stage scores serially in this task, so there are
   2535	        // no in-flight ScoreBatch calls here by construction (drain happened
@@ -770,7 +770,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    362	    pub fn reset_for_improvement(&mut self) {
    363	        self.level = EscalationLevel::L0;
    364	    }
-   365	
+   365
    366	    pub fn apply_stall_observation(&mut self, observation: StallObservation) -> EscalationSnapshot {
    367	        if observation.improved {
    368	            self.reset_for_improvement();
@@ -779,13 +779,13 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    371	        }
    372	        self.snapshot()
    373	    }
-   374	
+   374
    375	    pub fn advance_one_stall_window(&mut self) -> EscalationSnapshot {
    376	        let next = self.level.get().saturating_add(1);
    377	        self.set_level(EscalationLevel::from_capped_u32(next));
    378	        self.snapshot()
    379	    }
-   380	
+   380
    381	    pub fn set_completed_stall_windows(
    382	        &mut self,
    383	        completed_stall_windows: u64,
@@ -795,7 +795,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    387	        self.set_level(level);
    388	        self.snapshot()
    389	    }
-   390	
+   390
    391	    fn set_level(&mut self, requested: EscalationLevel) {
    392	        let next = self.level.max(requested.min(self.knobs.max_level));
    393	        if self.level < EscalationLevel::L4 && next >= EscalationLevel::L4 {
@@ -808,7 +808,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
 ### crates/orch-core/src/types.rs (473–498)
 
 ```text
-   473	
+   473
    474	#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
    475	pub struct SchedulingConfig {
    476	    pub mode: SchedMode,
@@ -819,7 +819,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    481	    pub hypervisor_endpoints: Vec<String>,
    482	    pub allow_class_mismatch: bool,
    483	}
-   484	
+   484
    485	impl Default for SchedulingConfig {
    486	    fn default() -> Self {
    487	        Self {
@@ -833,7 +833,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    495	        }
    496	    }
    497	}
-   498	
+   498
 ```
 
 ### crates/orch-driver/src/input_synth.rs (305–327)

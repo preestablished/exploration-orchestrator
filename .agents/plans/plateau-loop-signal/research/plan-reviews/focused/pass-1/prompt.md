@@ -309,7 +309,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    262	        self.child_commits.push(commit);
    263	        Ok(self.child_commits.last().expect("new child commit"))
    264	    }
-   265	
+   265
    266	    pub fn finish(self, state: &mut CommitState) -> Result<BatchCommitOutcome, CommitError> {
    267	        let parent_visits = state.tree.increment_visits(self.parent)?;
    268	        let all_duplicate = !self.child_commits.is_empty()
@@ -327,7 +327,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    280	        })
    281	    }
    282	}
-   283	
+   283
    284	pub fn commit_batch(
    285	    state: &mut CommitState,
    286	    parent: NodeId,
@@ -341,7 +341,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    294	    }
    295	    batch.finish(state)
    296	}
-   297	
+   297
    298	fn commit_child(
    299	    state: &mut CommitState,
    300	    parent: NodeId,
@@ -370,7 +370,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    323	            }
    324	        };
    325	    }
-   326	
+   326
    327	    if let Some(commit) = child.duplicate_commit(&state.seen) {
    328	        state.cell_mirror.bump(child.payload.cell);
    329	        if let Some(existing) = commit.duplicate_route {
@@ -380,7 +380,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    333	        }
    334	        return Ok(commit);
    335	    }
-   336	
+   336
    337	    let worse_than_parent = child.payload.score.get() + rules.epsilon_keep < parent_score;
    338	    let known_cell = state.cell_mirror.count(child.payload.cell) > 0;
    339	    if worse_than_parent && known_cell {
@@ -390,24 +390,24 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    343	            None,
    344	        ));
    345	    }
-   346	
+   346
    347	    let child_id = state.tree.insert_child(parent, child.payload)?;
    348	    state.ensure_tracking(child_id);
    349	    state.seen.insert(child.payload.state_hash, child_id);
    350	    state.cell_mirror.bump(child.payload.cell);
    351	    state.frontier.insert(child_id)?;
-   352	
+   352
    353	    if child.goal {
    354	        state.tree.mark_goal(child_id)?;
    355	    }
-   356	
+   356
    357	    Ok(ChildCommit::new(
    358	        CommitDisposition::Keep,
    359	        Some(child_id),
    360	        None,
    361	    ))
    362	}
-   363	
+   363
    364	/// Applies commit rules 4/5 for one expansion of `parent` (visit already
    365	/// incremented). Public for the resume replay path, which recomputes batch
    366	/// effects child-by-child.
@@ -427,7 +427,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    380	    } else {
    381	        state.all_duplicate_streaks[parent_index] = 0;
    382	    }
-   383	
+   383
    384	    let reason = if parent_visits >= rules.max_visits_per_node {
    385	        Some(FrontierEvictReason::MaxVisits)
    386	    } else if state.all_duplicate_streaks[parent_index] >= rules.exhaust_after_dup_expansions {
@@ -435,14 +435,14 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    388	    } else {
    389	        None
    390	    };
-   391	
+   391
    392	    if reason.is_some() {
    393	        state.tree.mark_exhausted(parent)?;
    394	        if state.frontier.contains(parent) {
    395	            state.frontier.remove(parent)?;
    396	        }
    397	    }
-   398	
+   398
 ```
 
 ### crates/orch-core/src/plateau.rs (362–397)
@@ -451,7 +451,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    362	    pub fn reset_for_improvement(&mut self) {
    363	        self.level = EscalationLevel::L0;
    364	    }
-   365	
+   365
    366	    pub fn apply_stall_observation(&mut self, observation: StallObservation) -> EscalationSnapshot {
    367	        if observation.improved {
    368	            self.reset_for_improvement();
@@ -460,13 +460,13 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    371	        }
    372	        self.snapshot()
    373	    }
-   374	
+   374
    375	    pub fn advance_one_stall_window(&mut self) -> EscalationSnapshot {
    376	        let next = self.level.get().saturating_add(1);
    377	        self.set_level(EscalationLevel::from_capped_u32(next));
    378	        self.snapshot()
    379	    }
-   380	
+   380
    381	    pub fn set_completed_stall_windows(
    382	        &mut self,
    383	        completed_stall_windows: u64,
@@ -476,7 +476,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    387	        self.set_level(level);
    388	        self.snapshot()
    389	    }
-   390	
+   390
    391	    fn set_level(&mut self, requested: EscalationLevel) {
    392	        let next = self.level.max(requested.min(self.knobs.max_level));
    393	        if self.level < EscalationLevel::L4 && next >= EscalationLevel::L4 {
@@ -496,7 +496,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1033	                Err(error) => return Err(error),
   1034	            }
   1035	        }
-  1036	
+  1036
   1037	        // Collect the replayable window: upward from batch_seq.
   1038	        let inflight = u64::from(self.cfg.config.scheduling.max_inflight_batches.max(1));
   1039	        let mut intents = Vec::new();
@@ -526,9 +526,9 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1063	        intents.sort_by_key(|intent| intent.seq);
   1064	        Ok(intents)
   1065	    }
-  1066	
+  1066
   1067	    // ── the loop ────────────────────────────────────────────────────────────
-  1068	
+  1068
 ```
 
 ### crates/orch-server/src/experiment.rs (1540–1609)
@@ -566,7 +566,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1569	            }
   1570	            children.push(child);
   1571	        }
-  1572	
+  1572
   1573	        self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
   1574	        self.ensure_checkpoint_owner("node-commit").await?;
   1575	        let mut transition = BatchCapture::load(
@@ -581,11 +581,11 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1584	                .map(|(job, result)| (job.job_idx, result.state_hash)),
   1585	        )
   1586	        .await?;
-  1587	
+  1587
   1588	        let rules = CommitRules::from_config(&self.cfg.config);
   1589	        let mut batch =
   1590	            BatchCommit::new(&self.commit_state, done.parent, &rules).map_err(commit_error)?;
-  1591	
+  1591
   1592	        // Store writes + events per the commit rules.
   1593	        let ts = self.expansions;
   1594	        let mut committed_count = 0u64;
@@ -636,7 +636,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1962	                    continue;
   1963	                }
   1964	            }
-  1965	
+  1965
   1966	            let prune = result.prune || job.verdict == JobVerdict::GuestHang;
   1967	            let duplicate = self.commit_state.seen.get(hash).is_some();
   1968	            let novelty =
@@ -652,7 +652,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   1978	                result.stage,
   1979	                capture.frame_counter,
   1980	            );
-  1981	
+  1981
   1982	            if prune {
   1983	                all_duplicate = false;
   1984	                match rules.prune_action {
@@ -696,7 +696,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   2022	                }
   2023	                continue;
   2024	            }
-  2025	
+  2025
   2026	            if duplicate {
   2027	                let route = self.commit_state.seen.get(hash);
   2028	                self.record_duplicate(&mut transition, &done, job.job_idx, hash, route)
@@ -727,7 +727,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   2053	                );
   2054	                continue;
   2055	            }
-  2056	
+  2056
   2057	            all_duplicate = false;
   2058	            let worse = payload.score.get() + rules.epsilon_keep < parent_score_value;
   2059	            let known_cell = self.commit_state.cell_mirror.count(cell) > 0;
@@ -743,12 +743,12 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
 
 ```text
   2566	        self.crash_check(CrashPoint::AfterCheckpointArchive)?;
-  2567	
+  2567
   2568	        let checkpoint =
   2569	            self.build_checkpoint(&checkpoint_id, &archive.archive_ref, archive.archive_seq)?;
   2570	        let bytes = encode_checkpoint(&checkpoint)
   2571	            .map_err(|error| ClientError::new(ClientErrorKind::Internal, error.to_string()))?;
-  2572	
+  2572
   2573	        self.crash_check(CrashPoint::BeforeCasPut)?;
   2574	        let store = self.store.clone();
   2575	        let expected = match self.ckpt_generation {
@@ -779,7 +779,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
   2600	        };
   2601	        self.ckpt_generation = Some(response.generation);
   2602	        self.crash_check(CrashPoint::AfterCasPut)?;
-  2603	
+  2603
   2604	        // WAL truncation: the checkpoint covers every batch below the
   2605	        // effective seq. While WAL replay is still outstanding (a Pause or
   2606	        // goal checkpoint can fire mid-replay) the effective seq is capped
@@ -853,7 +853,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
 ```text
     67	    pub mining_in_progress: bool,
     68	}
-    69	
+    69
     70	#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     71	pub struct ProposeBurstsRequest {
     72	    pub experiment_id: String,
@@ -864,7 +864,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     77	    pub model: ModelKind,
     78	    pub config_overrides_yaml: Vec<u8>,
     79	}
-    80	
+    80
     81	#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     82	pub struct ProposeBurstsResponse {
     83	    pub bursts: Vec<ProvenancedBurst>,
@@ -873,14 +873,14 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
     86	    pub seed: u64,
     87	    pub degraded: Vec<DegradedGenerator>,
     88	}
-    89	
+    89
     90	#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     91	pub struct MineMacrosRequest {
     92	    pub experiment_id: String,
     93	    pub paths: Vec<PathSample>,
     94	    pub params: MiningParams,
     95	}
-    96	
+    96
     97	#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     98	pub struct MineMacrosResponse {
     99	    pub macro_pack_yaml: Vec<u8>,
@@ -889,7 +889,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    102	    pub paths_used: u32,
    103	    pub tokens_scanned: u64,
    104	}
-   105	
+   105
    106	#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
    107	pub struct NodeContext {
    108	    pub node_id: NodeId,
@@ -911,11 +911,11 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
 
 ```text
    395	    }
-   396	
+   396
    397	    pub fn verify(&self, index: u32, hash: StateHash) -> ClientResult<()> {
    398	        verify_observation(self.observations(), index, hash).map_err(write_error)
    399	    }
-   400	
+   400
    401	    pub async fn record(
    402	        &mut self,
    403	        store: &impl AsyncStore,
@@ -953,7 +953,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    435	        }
    436	        Ok(projections)
    437	    }
-   438	
+   438
    439	    pub async fn seal(
    440	        &mut self,
    441	        store: &impl AsyncStore,
@@ -966,7 +966,7 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    448	        })
    449	        .await
    450	    }
-   451	
+   451
    452	    async fn merge(
    453	        &mut self,
    454	        store: &impl AsyncStore,
@@ -998,5 +998,5 @@ Base `cargo fmt --all -- --check` and `cargo build --workspace` passed. A dispos
    480	        Ok(())
    481	    }
    482	}
-   483	
+   483
 ```

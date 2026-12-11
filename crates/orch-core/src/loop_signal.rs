@@ -132,6 +132,36 @@ impl LoopSignal {
         self.prefix
     }
 
+    /// Checks coverage at the durable boundary and through the surviving WAL.
+    pub fn covers_resume(&self, bound: u64, next: u64, wal: impl IntoIterator<Item = u64>) -> bool {
+        if self.unavailable.is_some() || self.prefix != bound {
+            return false;
+        }
+        let mut sparse = self.sparse.iter().copied().peekable();
+        let mut expected = self.prefix;
+        for seq in wal {
+            while sparse.peek() == Some(&expected) {
+                sparse.next();
+                expected += 1;
+            }
+            if seq > expected {
+                return false;
+            }
+            if seq == expected {
+                expected += 1;
+            }
+        }
+        while sparse.peek() == Some(&expected) {
+            sparse.next();
+            expected += 1;
+        }
+        expected == next
+    }
+
+    pub fn admitted_hashes(&self) -> impl Iterator<Item = StateHash> + '_ {
+        self.graph.keys().copied()
+    }
+
     pub fn unavailable(&self) -> Option<Unavailable> {
         self.unavailable
     }
@@ -323,19 +353,20 @@ impl LoopSignal {
         let vertices: Vec<_> = self.graph.keys().copied().collect();
         let index = |hash: &StateHash| vertices.binary_search(hash).expect("admitted hash") as u32;
         let members = |component: &Component| component.members.iter().map(index).collect();
+        let (confirmed, provisional) = (members(&self.confirmed), members(&self.provisional));
         LoopSnapshot {
             arcs: self
                 .graph
                 .iter()
                 .flat_map(|(from, targets)| targets.iter().map(move |to| (index(from), index(to))))
                 .collect(),
-            vertices: vertices.clone(),
+            vertices,
             prefix: self.prefix,
             sparse: self.sparse.iter().copied().collect(),
             unavailable: self.unavailable,
-            confirmed: (members(&self.confirmed), self.confirmed.batches),
+            confirmed: (confirmed, self.confirmed.batches),
             provisional: (
-                members(&self.provisional),
+                provisional,
                 self.provisional.batches,
                 self.provisional.slots,
             ),

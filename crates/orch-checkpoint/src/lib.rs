@@ -13,7 +13,12 @@ use orch_core::types::{CellKey, NodeId, StateHash};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const CHECKPOINT_VERSION: u32 = 1;
+pub const CHECKPOINT_VERSION: u32 = 2;
+pub const MAX_LOOP_CHECKPOINT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+
+mod loop_checkpoint;
+pub use loop_checkpoint::LoopSignalCheckpoint;
 
 /// Experiment lifecycle state (API.md §1 enum).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +90,7 @@ pub struct PlateauCheckpoint {
 
 /// The orchestrator checkpoint (ARCHITECTURE.md §8, field-for-field).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CheckpointV1 {
+pub struct CheckpointV2 {
     pub version: u32,
     pub experiment_id: String,
     /// blake3 of the canonical effective ExperimentConfig; resume refuses
@@ -112,6 +117,7 @@ pub struct CheckpointV1 {
     /// SeenMap entries, sorted by state hash.
     pub seen: Vec<(StateHash, NodeId)>,
     pub plateau: PlateauCheckpoint,
+    pub loop_signal: LoopSignalCheckpoint,
     pub goal_nodes: Vec<NodeId>,
     pub status: ExperimentState,
 }
@@ -159,7 +165,7 @@ impl fmt::Display for CheckpointError {
 
 impl std::error::Error for CheckpointError {}
 
-pub fn encode_checkpoint(checkpoint: &CheckpointV1) -> Result<Vec<u8>, CheckpointError> {
+pub fn encode_checkpoint(checkpoint: &CheckpointV2) -> Result<Vec<u8>, CheckpointError> {
     if checkpoint.version != CHECKPOINT_VERSION {
         return Err(CheckpointError::Encode(format!(
             "unsupported checkpoint version {}",
@@ -167,6 +173,10 @@ pub fn encode_checkpoint(checkpoint: &CheckpointV1) -> Result<Vec<u8>, Checkpoin
         )));
     }
     validate_sorted(checkpoint).map_err(CheckpointError::Encode)?;
+    checkpoint
+        .loop_signal
+        .check_size()
+        .map_err(CheckpointError::Encode)?;
     postcard::to_allocvec(checkpoint).map_err(|error| CheckpointError::Encode(error.to_string()))
 }
 
@@ -175,15 +185,30 @@ pub fn decode_checkpoint(
     bytes: &[u8],
     expected_experiment_id: &str,
     expected_config_hash: &[u8; 32],
-) -> Result<CheckpointV1, CheckpointError> {
-    let checkpoint: CheckpointV1 =
-        postcard::from_bytes(bytes).map_err(|error| CheckpointError::Decode(error.to_string()))?;
-    if checkpoint.version != CHECKPOINT_VERSION {
+) -> Result<CheckpointV2, CheckpointError> {
+    if bytes.len() > MAX_CHECKPOINT_BYTES {
+        return Err(CheckpointError::Decode(
+            "checkpoint exceeds 16 MiB".to_owned(),
+        ));
+    }
+    let (version, _) = postcard::take_from_bytes::<u32>(bytes)
+        .map_err(|error| CheckpointError::Decode(error.to_string()))?;
+    if version != CHECKPOINT_VERSION {
         return Err(CheckpointError::Mismatch(format!(
-            "checkpoint version {} != supported {CHECKPOINT_VERSION}",
-            checkpoint.version
+            "unsupported checkpoint version {version}; start a fresh run"
         )));
     }
+    let (checkpoint, remaining): (CheckpointV2, _) = postcard::take_from_bytes(bytes)
+        .map_err(|error| CheckpointError::Decode(error.to_string()))?;
+    if !remaining.is_empty() {
+        return Err(CheckpointError::Decode(
+            "trailing checkpoint bytes".to_owned(),
+        ));
+    }
+    checkpoint
+        .loop_signal
+        .validate()
+        .map_err(CheckpointError::Decode)?;
     if checkpoint.experiment_id != expected_experiment_id {
         return Err(CheckpointError::Mismatch(format!(
             "checkpoint experiment '{}' != requested '{expected_experiment_id}'",
@@ -207,7 +232,7 @@ pub fn decode_intent(bytes: &[u8]) -> Result<ExpansionIntent, CheckpointError> {
     postcard::from_bytes(bytes).map_err(|error| CheckpointError::Decode(error.to_string()))
 }
 
-fn validate_sorted(checkpoint: &CheckpointV1) -> Result<(), String> {
+fn validate_sorted(checkpoint: &CheckpointV2) -> Result<(), String> {
     if !checkpoint
         .cell_mirror
         .windows(2)
@@ -230,8 +255,8 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn sample_checkpoint() -> CheckpointV1 {
-        CheckpointV1 {
+    fn sample_checkpoint() -> CheckpointV2 {
+        CheckpointV2 {
             version: CHECKPOINT_VERSION,
             experiment_id: "exp-a".to_owned(),
             config_hash: [0x11; 32],
@@ -289,6 +314,9 @@ mod tests {
                     max_level: 4,
                 },
             },
+            loop_signal: orch_core::loop_signal::LoopSignal::new(StateHash::new([0xaa; 32]))
+                .snapshot()
+                .into(),
             goal_nodes: vec![NodeId::new(40)],
             status: ExperimentState::Running,
         }
@@ -297,7 +325,7 @@ mod tests {
     /// Pinned golden vector: digest of the canonical encoding of
     /// `sample_checkpoint()`. Breaks loudly on field reorders or type
     /// changes — bump CHECKPOINT_VERSION instead of editing this.
-    const GOLDEN_CHECKPOINT_DIGEST: &str = "12b7cb69a38cc09024954a3cb42b4aaf";
+    const GOLDEN_CHECKPOINT_DIGEST: &str = "fc62d43d45d4cf570edba69356013b05";
 
     #[test]
     fn checkpoint_round_trips_and_matches_the_golden_vector() {
@@ -311,6 +339,33 @@ mod tests {
         assert_eq!(
             digest, GOLDEN_CHECKPOINT_DIGEST,
             "checkpoint encoding changed; if intentional, bump CHECKPOINT_VERSION"
+        );
+    }
+
+    #[test]
+    fn rejects_the_v1_checkpoint_golden_bytes() {
+        let old = [
+            1, 5, 101, 120, 112, 45, 97, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+            17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 41, 17, 17, 42,
+            9, 192, 196, 7, 17, 237, 189, 1, 2, 3, 2, 0, 0, 9, 0, 1, 4, 16, 115, 99, 97, 114, 58,
+            98, 108, 97, 107, 101, 51, 58, 48, 48, 102, 102, 17, 7, 99, 107, 112, 116, 45, 49, 55,
+            1, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
+            34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51,
+            51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 68,
+            68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68, 68,
+            68, 68, 68, 68, 68, 68, 68, 68, 68, 2, 1, 3, 7, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2,
+            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0,
+            0, 0, 0, 0, 41, 64, 100, 10, 0, 1, 200, 1, 252, 169, 241, 210, 77, 98, 80, 63, 0, 0, 0,
+            0, 0, 0, 248, 63, 0, 0, 0, 0, 0, 0, 252, 63, 0, 0, 0, 0, 0, 0, 224, 63, 0, 0, 0, 0, 0,
+            0, 240, 63, 0, 0, 0, 0, 0, 0, 224, 63, 0, 0, 0, 0, 0, 0, 0, 64, 4, 1, 40, 1,
+        ];
+        assert_eq!(blake3_hex(&old), "12b7cb69a38cc09024954a3cb42b4aaf");
+        assert_eq!(
+            decode_checkpoint(&old, "exp-a", &[0x11; 32]),
+            Err(CheckpointError::Mismatch(
+                "unsupported checkpoint version 1; start a fresh run".into()
+            )),
         );
     }
 
@@ -342,7 +397,7 @@ mod tests {
         ));
 
         let mut wrong_version = checkpoint;
-        wrong_version.version = 2;
+        wrong_version.version = 3;
         assert!(matches!(
             encode_checkpoint(&wrong_version),
             Err(CheckpointError::Encode(_))
