@@ -4,6 +4,7 @@ pub mod commit;
 pub mod compile;
 pub mod config_rejections;
 pub mod frontier;
+pub mod loop_signal;
 pub mod mirror;
 pub mod plateau;
 pub mod policy;

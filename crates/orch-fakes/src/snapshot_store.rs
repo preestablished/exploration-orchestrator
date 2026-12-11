@@ -23,6 +23,7 @@ use crate::fault::{
 pub struct InMemorySnapshotStore {
     experiments: BTreeMap<String, ExperimentStore>,
     metadata: HashMap<MetadataKey, MetadataEntry>,
+    metadata_value_limit: Option<usize>,
     fault_injector: FaultInjector,
     last_fault: Cell<Option<FaultDecision>>,
     logical_clock: u64,
@@ -45,10 +46,18 @@ impl InMemorySnapshotStore {
         Self {
             experiments: BTreeMap::new(),
             metadata: HashMap::new(),
+            metadata_value_limit: None,
             fault_injector: FaultInjector::new(fault_plan),
             last_fault: Cell::new(None),
             logical_clock: 0,
         }
+    }
+
+    /// Enforces a metadata value ceiling for store-boundary fixtures.
+    #[must_use]
+    pub fn with_metadata_value_limit(mut self, bytes: usize) -> Self {
+        self.metadata_value_limit = Some(bytes);
+        self
     }
 
     #[must_use]
@@ -354,6 +363,15 @@ impl SnapshotStoreClient for InMemorySnapshotStore {
     }
 
     fn put_metadata(&mut self, request: PutMetadataRequest) -> ClientResult<PutMetadataResponse> {
+        if self
+            .metadata_value_limit
+            .is_some_and(|limit| request.value.len() > limit)
+        {
+            return Err(ClientError::new(
+                ClientErrorKind::InvalidRequest,
+                "metadata value exceeds store limit",
+            ));
+        }
         self.decide_fault("put_metadata", request_identity(&request), 0)?;
         let current_generation = self
             .metadata

@@ -1,12 +1,16 @@
 //! Pure commit-rule decisions for scored child candidates.
 
 use core::fmt;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 
 use crate::frontier::{Frontier, FrontierError};
 use crate::mirror::{CellMirror, SeenMap};
 use crate::tree::{NodePayload, Tree, TreeError};
 use crate::types::{
     CommitDisposition, DiscardReason, ExperimentConfig, FrontierEvictReason, NodeId, PruneAction,
+    SchedMode, StateHash,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +19,7 @@ pub struct CommitRules {
     pub epsilon_keep: f64,
     pub max_visits_per_node: u32,
     pub exhaust_after_dup_expansions: u32,
+    replace_retained_route: bool,
 }
 
 impl CommitRules {
@@ -29,6 +34,7 @@ impl CommitRules {
             epsilon_keep,
             max_visits_per_node,
             exhaust_after_dup_expansions,
+            replace_retained_route: false,
         }
     }
 
@@ -38,6 +44,20 @@ impl CommitRules {
             epsilon_keep: config.plateau.epsilon_s,
             max_visits_per_node: config.selection.max_visits_per_node,
             exhaust_after_dup_expansions: config.selection.exhaust_after_dup_expansions,
+            replace_retained_route: config.scheduling.mode == SchedMode::Deterministic,
+        }
+    }
+
+    /// Ordered decisions route later aliases to the latest retained row.
+    pub fn retain_hash(&self, seen: &mut SeenMap, hash: StateHash, node: NodeId) {
+        seen.replace(hash, self.retained_route(seen.get(hash), node));
+    }
+
+    fn retained_route(&self, previous: Option<NodeId>, retained: NodeId) -> NodeId {
+        if self.replace_retained_route {
+            retained
+        } else {
+            previous.unwrap_or(retained)
         }
     }
 }
@@ -74,20 +94,9 @@ impl ScoredChild {
         self.goal = true;
         self
     }
-    /// Classifies a duplicate without changing visits or the cell mirror.
-    #[must_use]
-    pub fn duplicate_commit(self, seen: &SeenMap) -> Option<ChildCommit> {
-        (!self.prune && self.duplicate).then(|| {
-            ChildCommit::new(
-                CommitDisposition::Discard(DiscardReason::Duplicate),
-                None,
-                seen.get(self.payload.state_hash),
-            )
-        })
-    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildCommit {
     pub disposition: CommitDisposition,
     pub node_id: Option<NodeId>,
@@ -250,6 +259,10 @@ impl<'a> BatchCommit<'a> {
         })
     }
 
+    pub fn preview_child(&self, state: &CommitState, child: ScoredChild) -> ChildCommit {
+        plan_child(state, self.parent_score, child, self.rules)
+    }
+
     pub fn apply_child(
         &mut self,
         state: &mut CommitState,
@@ -295,6 +308,89 @@ pub fn commit_batch(
     batch.finish(state)
 }
 
+pub fn classify_child(
+    rules: &CommitRules,
+    parent_score: f64,
+    child: ScoredChild,
+    known_cell: bool,
+) -> CommitDisposition {
+    if child.prune {
+        return match rules.prune_action {
+            PruneAction::Drop => CommitDisposition::Discard(DiscardReason::PruneDrop),
+            PruneAction::Exhausted => CommitDisposition::PrunedExhausted,
+        };
+    }
+    if child.duplicate {
+        return CommitDisposition::Discard(DiscardReason::Duplicate);
+    }
+    if child.payload.score.get() + rules.epsilon_keep < parent_score && known_cell {
+        return CommitDisposition::Discard(DiscardReason::Regression);
+    }
+    CommitDisposition::Keep
+}
+
+pub fn preview_batch(
+    state: &CommitState,
+    parent: NodeId,
+    children: &[ScoredChild],
+    rules: &CommitRules,
+) -> Result<Vec<ChildCommit>, CommitError> {
+    let batch = BatchCommit::new(state, parent, rules)?;
+    let mut routes = BTreeMap::new();
+    let mut cells = BTreeMap::new();
+    let mut next_id = state.tree.next_id().get();
+    Ok(children
+        .iter()
+        .map(|&child| {
+            let cell = child.payload.cell;
+            let hash = child.payload.state_hash;
+            let count = cells
+                .entry(cell)
+                .or_insert_with(|| state.cell_mirror.count(cell));
+            let disposition = classify_child(rules, batch.parent_score, child, *count > 0);
+            match disposition {
+                CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
+                    let node = NodeId::new(next_id);
+                    next_id += 1;
+                    let previous = routes.get(&hash).copied().or_else(|| state.seen.get(hash));
+                    routes.insert(hash, rules.retained_route(previous, node));
+                    *count = count.checked_add(1).expect("cell count overflow");
+                    ChildCommit::new(disposition, Some(node), None)
+                }
+                CommitDisposition::Discard(DiscardReason::Duplicate) => {
+                    *count = count.checked_add(1).expect("cell count overflow");
+                    let route = routes.get(&hash).copied().or_else(|| state.seen.get(hash));
+                    ChildCommit::new(disposition, None, route)
+                }
+                CommitDisposition::Discard(_) => ChildCommit::new(disposition, None, None),
+            }
+        })
+        .collect())
+}
+
+fn plan_child(
+    state: &CommitState,
+    parent_score: f64,
+    child: ScoredChild,
+    rules: &CommitRules,
+) -> ChildCommit {
+    let disposition = classify_child(
+        rules,
+        parent_score,
+        child,
+        state.cell_mirror.count(child.payload.cell) > 0,
+    );
+    match disposition {
+        CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
+            ChildCommit::new(disposition, Some(state.tree.next_id()), None)
+        }
+        CommitDisposition::Discard(DiscardReason::Duplicate) => {
+            ChildCommit::new(disposition, None, state.seen.get(child.payload.state_hash))
+        }
+        CommitDisposition::Discard(_) => ChildCommit::new(disposition, None, None),
+    }
+}
+
 fn commit_child(
     state: &mut CommitState,
     parent: NodeId,
@@ -302,63 +398,36 @@ fn commit_child(
     child: ScoredChild,
     rules: &CommitRules,
 ) -> Result<ChildCommit, CommitError> {
-    if child.prune {
-        return match rules.prune_action {
-            PruneAction::Drop => Ok(ChildCommit::new(
-                CommitDisposition::Discard(DiscardReason::PruneDrop),
-                None,
-                None,
-            )),
-            PruneAction::Exhausted => {
-                let child_id = state.tree.insert_child(parent, child.payload)?;
-                state.ensure_tracking(child_id);
+    let commit = plan_child(state, parent_score, child, rules);
+    let disposition = commit.disposition;
+    match disposition {
+        CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
+            let child_id = state.tree.insert_child(parent, child.payload)?;
+            state.ensure_tracking(child_id);
+            if disposition == CommitDisposition::PrunedExhausted {
                 state.tree.mark_pruned(child_id)?;
-                state.seen.insert(child.payload.state_hash, child_id);
-                state.cell_mirror.bump(child.payload.cell);
-                Ok(ChildCommit::new(
-                    CommitDisposition::PrunedExhausted,
-                    Some(child_id),
-                    None,
-                ))
             }
-        };
-    }
-
-    if let Some(commit) = child.duplicate_commit(&state.seen) {
-        state.cell_mirror.bump(child.payload.cell);
-        if let Some(existing) = commit.duplicate_route {
-            if existing != parent {
-                state.tree.increment_visits(existing)?;
+            rules.retain_hash(&mut state.seen, child.payload.state_hash, child_id);
+            state.cell_mirror.bump(child.payload.cell);
+            if disposition == CommitDisposition::Keep {
+                state.frontier.insert(child_id)?;
+                if child.goal {
+                    state.tree.mark_goal(child_id)?;
+                }
             }
+            Ok(ChildCommit::new(disposition, Some(child_id), None))
         }
-        return Ok(commit);
+        CommitDisposition::Discard(DiscardReason::Duplicate) => {
+            state.cell_mirror.bump(child.payload.cell);
+            if let Some(existing) = commit.duplicate_route {
+                if existing != parent {
+                    state.tree.increment_visits(existing)?;
+                }
+            }
+            Ok(commit)
+        }
+        CommitDisposition::Discard(_) => Ok(ChildCommit::new(disposition, None, None)),
     }
-
-    let worse_than_parent = child.payload.score.get() + rules.epsilon_keep < parent_score;
-    let known_cell = state.cell_mirror.count(child.payload.cell) > 0;
-    if worse_than_parent && known_cell {
-        return Ok(ChildCommit::new(
-            CommitDisposition::Discard(DiscardReason::Regression),
-            None,
-            None,
-        ));
-    }
-
-    let child_id = state.tree.insert_child(parent, child.payload)?;
-    state.ensure_tracking(child_id);
-    state.seen.insert(child.payload.state_hash, child_id);
-    state.cell_mirror.bump(child.payload.cell);
-    state.frontier.insert(child_id)?;
-
-    if child.goal {
-        state.tree.mark_goal(child_id)?;
-    }
-
-    Ok(ChildCommit::new(
-        CommitDisposition::Keep,
-        Some(child_id),
-        None,
-    ))
 }
 
 /// Applies commit rules 4/5 for one expansion of `parent` (visit already
@@ -435,6 +504,39 @@ mod tests {
 
     fn rules() -> CommitRules {
         CommitRules::new(PruneAction::Exhausted, 0.001, 64, 8)
+    }
+
+    #[test]
+    fn preview_matches_commit_for_alias_routes_and_cell_updates() {
+        let mut state = CommitState::from_root(payload(1, 10.0, 1));
+        let mut rules = CommitRules::new(PruneAction::Exhausted, 0.001, 64, 8);
+        rules.replace_retained_route = true;
+        let children = [
+            ScoredChild::new(payload(2, 11.0, 7)),
+            ScoredChild::new(payload(2, 12.0, 7)).prune(),
+            ScoredChild::new(payload(2, 12.0, 7)).duplicate(),
+            ScoredChild::new(payload(2, 1.0, 7)),
+            ScoredChild::new(payload(1, 11.0, 99)).duplicate(),
+            ScoredChild::new(payload(3, 1.0, 99)),
+        ];
+        let before = state.clone();
+        let preview = preview_batch(&state, NodeId::ROOT, &children, &rules).unwrap();
+        assert_eq!(state, before);
+        assert_eq!(preview[2].duplicate_route, preview[1].node_id);
+        assert_eq!(
+            preview[3].disposition,
+            CommitDisposition::Discard(DiscardReason::Regression)
+        );
+        assert_eq!(
+            preview[5].disposition,
+            CommitDisposition::Discard(DiscardReason::Regression)
+        );
+        assert_eq!(
+            commit_batch(&mut state, NodeId::ROOT, &children, &rules)
+                .unwrap()
+                .child_commits,
+            preview
+        );
     }
 
     #[test]

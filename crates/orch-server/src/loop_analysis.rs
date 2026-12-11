@@ -122,7 +122,9 @@ pub enum LoopAnalysisError {
 impl std::fmt::Display for LoopAnalysisError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnsupportedStore => f.write_str("missing or unsupported transition format"),
+            Self::UnsupportedStore => {
+                f.write_str("missing or unsupported transition format; start a fresh run")
+            }
             Self::MissingCheckpoint => f.write_str("missing experiment checkpoint"),
             Self::BoundBelowCheckpoint {
                 requested,
@@ -242,13 +244,13 @@ pub fn load_graph<S: SnapshotStoreClient>(
                 LoopAnalysisError::Malformed(format!("batch {seq}: {message}"))
             }
             DecodeError::Version => LoopAnalysisError::Malformed(format!(
-                "batch {seq}: unsupported transition metadata version"
+                "batch {seq}: unsupported transition format; start a fresh run"
             )),
         })?;
         if !nodes.contains_key(&batch.parent) {
             return Err(LoopAnalysisError::DanglingEndpoint(batch.parent));
         }
-        if batch.sealed {
+        if batch.summary.is_some() {
             coverage.sealed_batch_count += 1;
         } else {
             coverage.unsealed_batches.push(seq);

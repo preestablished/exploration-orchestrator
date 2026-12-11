@@ -97,7 +97,11 @@ can group states that differ in gameplay.
 
 ## Rollout
 
-Use fresh runs. Stores without the transition format marker require a new
-run for offline analysis. This release includes no migration and uses the
-existing shared proto dependency. Plateau integration, Observatory UI, M6
-infrastructure, and private trace analysis remain deferred.
+Use fresh runs. V1 transition markers, rows and checkpoints require a fresh
+experiment for this release. The [online plateau signal](plateau-loop-signal.md)
+reads the immutable first-seal slot projection and verified tree identities.
+A match added after first seal continues to enrich the offline occurrence
+ledger without changing that projection. The event and offline report
+contracts still use the enriched ledger. This release uses the existing shared
+proto dependency. Observatory UI, M6 infrastructure and private trace
+analysis remain deferred.

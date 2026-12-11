@@ -278,6 +278,46 @@ pub fn stall_detected_payload(expansions_since_improvement: u64, window: u32) ->
     payload
 }
 
+pub fn loop_stall_payload(
+    experiment: &str,
+    seq: u64,
+    parent: NodeId,
+    states: usize,
+    batches: u8,
+) -> Payload {
+    Payload::from([
+        (
+            "experiment_id".to_owned(),
+            PayloadValue::Text(experiment.to_owned()),
+        ),
+        ("batch_seq".to_owned(), PayloadValue::U64(seq)),
+        ("parent_node_id".to_owned(), node_id_value(parent)),
+        ("scc_states".to_owned(), PayloadValue::U64(states as u64)),
+        (
+            "consecutive_returns".to_owned(),
+            PayloadValue::U64(u64::from(batches)),
+        ),
+    ])
+}
+
+pub fn loop_unavailable_payload(
+    experiment: &str,
+    seq: u64,
+    reason: orch_core::loop_signal::Unavailable,
+) -> Payload {
+    Payload::from([
+        (
+            "experiment_id".to_owned(),
+            PayloadValue::Text(experiment.to_owned()),
+        ),
+        ("batch_seq".to_owned(), PayloadValue::U64(seq)),
+        (
+            "reason".to_owned(),
+            PayloadValue::Text(reason.as_str().to_owned()),
+        ),
+    ])
+}
+
 #[must_use]
 pub fn escalation_changed_payload(level: u32, previous_level: u32) -> Payload {
     let mut payload = Payload::new();

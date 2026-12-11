@@ -463,7 +463,7 @@ mod fault_store {
             }
         }
 
-        pub fn with_transition_fault(target: MetadataKey, failure: Failure) -> Self {
+        pub fn with_metadata_fault(target: MetadataKey, failure: Failure) -> Self {
             Self {
                 target: Some(target),
                 ..Self::new(failure)
@@ -585,60 +585,163 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         Sealed,
     }
     let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
-    for (failure, retry_max, expected_faults, expected_puts, success, capture, events) in [
-        (Failure::BeforePut(1), 0, 1, 1, false, Capture::Missing, 0),
-        (Failure::BeforePut(2), 0, 1, 2, false, Capture::Unsealed, 1),
-        (
-            Failure::AfterPut {
-                nth: 1,
-                fail_confirmation: false,
-            },
-            0,
-            1,
-            2,
-            true,
-            Capture::Sealed,
-            1,
-        ),
-        (
-            Failure::AfterPut {
-                nth: 1,
-                fail_confirmation: false,
-            },
-            1,
-            1,
-            2,
-            true,
-            Capture::Sealed,
-            1,
-        ),
-        (
-            Failure::AfterPut {
+    struct Case {
+        failure: Failure,
+        retry_max: u32,
+        expected_faults: usize,
+        expected_puts: usize,
+        success: bool,
+        capture: Capture,
+        observations: usize,
+        events: usize,
+    }
+    for Case {
+        failure,
+        retry_max,
+        expected_faults,
+        expected_puts,
+        success,
+        capture,
+        observations,
+        events,
+    } in [
+        Case {
+            failure: Failure::BeforePut(1),
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 1,
+            success: false,
+            capture: Capture::Missing,
+            observations: 0,
+            events: 0,
+        },
+        Case {
+            failure: Failure::BeforePut(2),
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 2,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 0,
+            events: 0,
+        },
+        Case {
+            failure: Failure::BeforePut(3),
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 1,
                 fail_confirmation: true,
             },
-            0,
-            2,
-            1,
-            false,
-            Capture::Unsealed,
-            0,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 0,
+            expected_faults: 2,
+            expected_puts: 1,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 0,
+            events: 0,
+        },
+        Case {
+            failure: Failure::AfterPut {
+                nth: 1,
+                fail_confirmation: false,
+            },
+            retry_max: 1,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
+                nth: 1,
+                fail_confirmation: false,
+            },
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
+                nth: 2,
+                fail_confirmation: false,
+            },
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
+                nth: 2,
+                fail_confirmation: false,
+            },
+            retry_max: 1,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
+                nth: 3,
+                fail_confirmation: false,
+            },
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 2,
                 fail_confirmation: true,
             },
-            0,
-            2,
-            2,
-            false,
-            Capture::Sealed,
-            1,
-        ),
+            retry_max: 0,
+            expected_faults: 2,
+            expected_puts: 2,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 1,
+            events: 0,
+        },
+        Case {
+            failure: Failure::AfterPut {
+                nth: 3,
+                fail_confirmation: true,
+            },
+            retry_max: 0,
+            expected_faults: 2,
+            expected_puts: 3,
+            success: false,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
     ] {
         let world = FakeWorld::new(GridWorld::three_room());
-        let store = SyncAdapter::new(FaultStore::with_transition_fault(key.clone(), failure));
+        let store = SyncAdapter::new(FaultStore::with_metadata_fault(key.clone(), failure));
         let sink = SharedSink::default();
         let mut cfg = fixture_config(1, 1);
         cfg.config.scheduling.retry_max = retry_max;
@@ -685,6 +788,16 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
             orch_checkpoint::decode_checkpoint(&checkpoint.value, EXPERIMENT_ID, &cfg.config_hash)
                 .unwrap();
         assert_eq!(actual.status, outcome.state);
+        let signal = actual.loop_signal.restore().unwrap();
+        if success {
+            assert_eq!(signal.prefix(), 1);
+        } else {
+            assert_eq!(signal.prefix(), 0);
+            assert_eq!(
+                signal.unavailable(),
+                Some(orch_core::loop_signal::Unavailable::TerminalPartial)
+            );
+        }
         let captured = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, Some(1)).unwrap();
         let (missing, unsealed, sealed_count) = match capture {
             Capture::Missing => (vec![0], vec![], 0),
@@ -694,7 +807,8 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         assert_eq!(captured.coverage.missing_batches, missing);
         assert_eq!(captured.coverage.unsealed_batches, unsealed);
         assert_eq!(captured.coverage.sealed_batch_count, sealed_count);
-        if capture != Capture::Missing {
+        assert_eq!(captured.observations.len(), observations);
+        if observations != 0 {
             assert_eq!(
                 captured.observations,
                 [GraphObservation {
@@ -711,6 +825,110 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         }
         assert_eq!(projections(&sink).len(), events);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_checkpoint_ack_preserves_applied_loop_state_and_ownership() {
+    use fault_store::{Failure, FaultStore};
+
+    let world = FakeWorld::new(GridWorld::three_room());
+    let key = MetadataKey::checkpoint(EXPERIMENT_ID);
+    let store = SyncAdapter::new(FaultStore::with_metadata_fault(
+        key.clone(),
+        Failure::AfterPut {
+            nth: 2,
+            fail_confirmation: false,
+        },
+    ));
+    let mut cfg = fixture_config(6, 4);
+    cfg.config.selection.max_visits_per_node = 64;
+    cfg.config.checkpoint.every_commits = 3;
+    cfg.config.scheduling.retry_max = 1;
+    cfg.config_hash = config_hash(&cfg.config);
+    let mut script = vec![("0", Verdict::keep(1, 0.0))];
+    for seq in 0..4 {
+        for slot in 0..6 {
+            let name: &'static str = Box::leak(format!("b{seq}-j{slot}").into_boxed_str());
+            script.push((name, Verdict::duplicate(1)));
+        }
+    }
+    let live = SharedSink::default();
+    let first = run_scripted(
+        &world,
+        cfg.clone(),
+        store.clone(),
+        scripted_scorer(&world, script.clone()).await,
+        live.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.state, ExperimentState::Failed);
+    assert!(first
+        .failure_reason
+        .unwrap()
+        .starts_with(orch_server::experiment::REASON_CAS_OWNERSHIP_LOST));
+    let durable = store.service();
+    {
+        let durable = durable.lock().await;
+        assert_eq!(durable.puts, 3, "initial, lost ack, CAS retry");
+        assert_eq!(*durable.faults.lock().unwrap(), 1);
+        let row = durable.get_metadata(GetMetadataRequest { key }).unwrap();
+        let checkpoint =
+            orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash)
+                .unwrap();
+        assert_eq!(checkpoint.batch_seq, 3);
+        assert_eq!(checkpoint.plateau.level, 1);
+        assert_eq!(
+            checkpoint
+                .loop_signal
+                .restore()
+                .unwrap()
+                .confirmed()
+                .penalty_count,
+            3
+        );
+    }
+    assert_eq!(
+        live.0
+            .lock()
+            .unwrap()
+            .events_of_type("loop-stall-detected")
+            .len(),
+        1
+    );
+    world.hypervisor.service().lock().await.reclaim_session();
+    let replay = SharedSink::default();
+    let result = run_scripted(
+        &world,
+        cfg.clone(),
+        store.clone(),
+        scripted_scorer(&world, script).await,
+        replay.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.state, ExperimentState::BudgetExhausted);
+    assert_eq!(result.expansions, 4);
+    let durable = store.service();
+    let durable = durable.lock().await;
+    let row = durable
+        .get_metadata(GetMetadataRequest {
+            key: MetadataKey::checkpoint(EXPERIMENT_ID),
+        })
+        .unwrap();
+    let checkpoint =
+        orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash).unwrap();
+    assert_eq!(checkpoint.plateau.level, 1);
+    let signal = checkpoint.loop_signal.restore().unwrap();
+    assert_eq!(signal.prefix(), 4);
+    assert_eq!(signal.confirmed().penalty_count, 4);
+    assert!(signal.epoch_spent());
+
+    let replay = replay.0.lock().unwrap();
+    assert_eq!(replay.events_of_type("batch-completed").len(), 1);
+    assert!(replay.events_of_type("loop-stall-detected").is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -890,6 +1108,71 @@ async fn rebin_failure_checkpoints_after_duplicate_batch_completion() {
         orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash).unwrap();
     assert_eq!(checkpoint.status, ExperimentState::Failed);
     assert_eq!(checkpoint.batch_seq, 4);
+    assert_eq!(checkpoint.feature_map_version, 1);
+    assert_eq!(
+        checkpoint.loop_signal.clone().restore().unwrap().prefix(),
+        4
+    );
+    drop(store);
+    world.hypervisor.service().lock().await.reclaim_session();
+
+    for reject_rebin in [true, false] {
+        if !reject_rebin {
+            // The grid fake hashes the artifact reference, so represent an
+            // older loaded map hash explicitly to exercise the mismatch.
+            let mut checkpoint = checkpoint.clone();
+            checkpoint.feature_map_hash[0] ^= 1;
+            let service = world.store.service();
+            service
+                .lock()
+                .await
+                .put_metadata(orch_clients::snapshot_store::PutMetadataRequest {
+                    key: MetadataKey::checkpoint(EXPERIMENT_ID),
+                    value: orch_checkpoint::encode_checkpoint(&checkpoint).unwrap(),
+                    expected_generation:
+                        orch_clients::snapshot_store::MetadataExpectation::Generation(
+                            row.generation,
+                        ),
+                })
+                .unwrap();
+        }
+        let metadata = || async {
+            let service = world.store.service();
+            let row = service
+                .lock()
+                .await
+                .get_metadata(GetMetadataRequest {
+                    key: MetadataKey::checkpoint(EXPERIMENT_ID),
+                })
+                .unwrap();
+            row
+        };
+        let before = metadata().await;
+        let mut scorer = scripted_scorer(&world, []).await;
+        scorer.reject_rebin = reject_rebin;
+        let error = run_scripted(
+            &world,
+            cfg.clone(),
+            world.store.clone(),
+            scorer,
+            SharedSink::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(metadata().await, before);
+        if reject_rebin {
+            assert!(error.message().contains("scripted rebin failure"));
+        } else {
+            assert_eq!(
+                error.kind(),
+                orch_clients::ClientErrorKind::FailedPrecondition
+            );
+            assert!(error
+                .message()
+                .contains("feature map hash does not match the checkpoint"));
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1079,7 +1362,7 @@ async fn post_checkpoint_return_is_only_visible_with_an_explicit_tail_bound() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replay_resolves_an_unmatched_sibling_only_when_a_match_exists() {
+async fn deterministic_replay_keeps_the_staged_unmatched_sibling() {
     let world = FakeWorld::new(GridWorld::three_room());
     let mut cfg = fixture_config(2, 2);
     cfg.config.prune_action = PruneAction::Drop;
@@ -1129,24 +1412,17 @@ async fn replay_resolves_an_unmatched_sibling_only_when_a_match_exists() {
         .unwrap();
     assert_eq!(outcome.nodes, 2);
     let after = graph(&world, &cfg, None).await;
-    assert_eq!(
-        after.observations,
-        [GraphObservation {
-            matched: Some(NodeId::new(1)),
-            ..before.observations[0]
-        }]
-    );
+    assert_eq!(after.observations, before.observations);
     let events = projections(&replay);
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 1);
     assert_eq!(events[0].payload, observed[0].payload);
-    assert_projection(&events[1], EXPERIMENT_ID, 0, 1, 0, Some(1), 2);
     let report = analyze(&after);
     assert_eq!(
         report.counts,
         ObservationCounts {
             unique_job_keys: 1,
-            resolved_keys: 1,
-            currently_unresolved_keys: 0,
+            resolved_keys: 0,
+            currently_unresolved_keys: 1,
             ever_unresolved_keys: 1,
             distinct_traversal_arcs: 1,
         }
@@ -1162,9 +1438,9 @@ async fn failed_duplicate_capture_checkpoints_only_the_durable_child_prefix() {
         ([Verdict::keep(2, 10.0), Verdict::duplicate(1)], true),
     ] {
         let world = FakeWorld::new(GridWorld::three_room());
-        let store = SyncAdapter::new(FaultStore::with_transition_fault(
+        let store = SyncAdapter::new(FaultStore::with_metadata_fault(
             MetadataKey::transition_batch(EXPERIMENT_ID, 0),
-            Failure::BeforePut(1),
+            Failure::BeforePut(2),
         ));
         let mut cfg = fixture_config(2, 1);
         cfg.config.scheduling.retry_max = 0;
@@ -1314,7 +1590,8 @@ async fn unverified_child_creates_retain_the_last_safe_checkpoint() {
             })
             .is_ok());
         assert_eq!(input.coverage.checkpoint_end_exclusive, 0);
-        assert_eq!(input.coverage.missing_batches, [0]);
+        assert!(input.coverage.missing_batches.is_empty());
+        assert_eq!(input.coverage.unsealed_batches, [0]);
         assert!(input.observations.is_empty());
     }
 }
@@ -1372,5 +1649,101 @@ async fn failed_node_updates_checkpoint_the_confirmed_scorer_prefix() {
         let scorer = scorer.lock().await;
         let (_, _, archived, _, _) = scorer.archive_parts(EXPERIMENT_ID).unwrap();
         assert!(archived.contains(&StateHash::new([2; 32])));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deterministic_preseal_crashes_keep_sibling_disposition_and_improving_score() {
+    for (point, first_slot, second_slot) in [
+        (
+            CrashPoint::MidBatchCommit,
+            Verdict {
+                prune: true,
+                ..Verdict::keep(2, 0.0)
+            },
+            Verdict::keep(2, 1.0),
+        ),
+        (
+            CrashPoint::AfterCreateNode,
+            Verdict::keep(2, 1.0),
+            Verdict::duplicate(2),
+        ),
+    ] {
+        let mut cfg = fixture_config(2, 1);
+        cfg.config.prune_action = PruneAction::Drop;
+        cfg.config.selection.max_visits_per_node = 64;
+        cfg.config_hash = config_hash(&cfg.config);
+        let script = [
+            ("0", Verdict::keep(1, 0.0)),
+            ("b0-j0", first_slot),
+            ("b0-j1", second_slot),
+        ];
+        let mut results = Vec::new();
+        for crash in [false, true] {
+            let world = FakeWorld::new(GridWorld::three_room());
+            let fired = Arc::new(AtomicBool::new(false));
+            let first = run_fixture(
+                &world,
+                cfg.clone(),
+                &script,
+                None,
+                SharedSink::default(),
+                crash.then(|| {
+                    Box::new(CrashOnce {
+                        point,
+                        hits_until_crash: 1,
+                        fired: fired.clone(),
+                    }) as Box<dyn CrashPolicy>
+                }),
+            )
+            .await;
+            let outcome = if crash {
+                assert!(first.is_err());
+                assert!(fired.load(Ordering::Relaxed));
+                world.hypervisor.service().lock().await.reclaim_session();
+                run_fixture(
+                    &world,
+                    cfg.clone(),
+                    &script,
+                    None,
+                    SharedSink::default(),
+                    None,
+                )
+                .await
+                .unwrap()
+            } else {
+                first.unwrap()
+            };
+            assert_eq!(outcome.state, ExperimentState::BudgetExhausted);
+            let store = world.store.service();
+            let store = store.lock().await;
+            let row = store
+                .get_metadata(GetMetadataRequest {
+                    key: MetadataKey::checkpoint(EXPERIMENT_ID),
+                })
+                .unwrap();
+            let checkpoint =
+                orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash)
+                    .unwrap();
+            let graph = load_graph(&*store, EXPERIMENT_ID, &cfg.config_hash, None).unwrap();
+            assert_eq!(graph.observations.len(), 1);
+            assert_eq!(graph.coverage.sealed_batch_count, 1);
+            assert_eq!(
+                checkpoint.plateau.best_score,
+                Some(if first_slot.prune { 0.0 } else { 1.0 })
+            );
+            assert_eq!(
+                graph.observations[0].matched,
+                (!first_slot.prune).then_some(NodeId::new(1))
+            );
+            results.push((
+                checkpoint.plateau,
+                checkpoint.loop_signal,
+                checkpoint.cell_mirror,
+                checkpoint.seen,
+                graph.observations,
+            ));
+        }
+        assert_eq!(results[0], results[1], "{point:?}");
     }
 }

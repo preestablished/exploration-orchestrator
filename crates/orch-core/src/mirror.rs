@@ -116,6 +116,10 @@ impl SeenMap {
         }
     }
 
+    pub(crate) fn replace(&mut self, state_hash: StateHash, node: NodeId) {
+        self.map.insert(state_hash, node);
+    }
+
     pub fn get(&self, state_hash: StateHash) -> Option<NodeId> {
         self.map.get(&state_hash).copied()
     }
