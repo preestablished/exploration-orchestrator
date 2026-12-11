@@ -1,0 +1,638 @@
+//! Durable duplicate observations and generation-checked updates.
+
+use std::collections::BTreeMap;
+
+use orch_clients::{
+    snapshot_store::{
+        GetMetadataRequest, MetadataExpectation, MetadataGeneration, MetadataKey,
+        PutMetadataRequest,
+    },
+    ClientError, ClientErrorKind, ClientResult,
+};
+use orch_core::{
+    runtime_reasons::{REASON_CAS_OWNERSHIP_LOST, REASON_TRANSITION_LOG_WRITE_FAILED},
+    types::{NodeId, StateHash},
+};
+use orch_sched::{
+    ports::AsyncStore,
+    retry::{is_retryable, retry_rpc, RetryPolicy},
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+pub(crate) const TRANSITION_FORMAT_VERSION: u8 = 1;
+const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_KEY_BYTES: usize = 512;
+const MAX_JOBS: u32 = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TransitionFormatV1 {
+    pub version: u8,
+    pub experiment_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TransitionBatchV1 {
+    pub version: u8,
+    pub experiment_id: String,
+    pub batch_seq: u64,
+    pub parent: NodeId,
+    pub observations: BTreeMap<u32, DuplicateObservation>,
+    pub sealed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DuplicateObservation {
+    pub state_hash: StateHash,
+    pub matched: Option<NodeId>,
+    pub saw_unresolved: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DecodeError {
+    Malformed(&'static str),
+    Scope,
+    Version,
+}
+
+pub(crate) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, DecodeError> {
+    if bytes.len() > MAX_VALUE_BYTES {
+        return Err(DecodeError::Malformed("transition metadata exceeds 16 MiB"));
+    }
+    let value = postcard::from_bytes(bytes)
+        .map_err(|_| DecodeError::Malformed("invalid transition metadata"))?;
+    if postcard::to_allocvec(&value).as_deref() != Ok(bytes) {
+        return Err(DecodeError::Malformed("noncanonical transition metadata"));
+    }
+    Ok(value)
+}
+
+pub(crate) fn decode_format(
+    bytes: &[u8],
+    experiment: &str,
+) -> Result<TransitionFormatV1, DecodeError> {
+    let marker: TransitionFormatV1 = decode(bytes)?;
+    if marker.experiment_id != experiment {
+        return Err(DecodeError::Scope);
+    }
+    if marker.version != TRANSITION_FORMAT_VERSION {
+        return Err(DecodeError::Version);
+    }
+    Ok(marker)
+}
+
+pub(crate) fn decode_batch(
+    bytes: &[u8],
+    experiment: &str,
+    seq: u64,
+) -> Result<TransitionBatchV1, DecodeError> {
+    let batch: TransitionBatchV1 = decode(bytes)?;
+    if batch.experiment_id != experiment {
+        return Err(DecodeError::Scope);
+    }
+    if batch.version != TRANSITION_FORMAT_VERSION
+        || batch.batch_seq != seq
+        || batch.observations.len() > MAX_JOBS as usize
+        || batch.observations.iter().any(|(&index, observation)| {
+            index >= MAX_JOBS || (observation.matched.is_none() && !observation.saw_unresolved)
+        })
+    {
+        return Err(DecodeError::Malformed(
+            "invalid transition batch identity or observation",
+        ));
+    }
+    Ok(batch)
+}
+
+pub(crate) fn validate_keys(experiment: &str) -> ClientResult<()> {
+    if [
+        MetadataKey::transition_batch(experiment, 0),
+        MetadataKey::transition_format(experiment),
+    ]
+    .iter()
+    .any(|key| key.as_str().len() > MAX_KEY_BYTES)
+    {
+        return Err(write_error(ClientError::new(
+            ClientErrorKind::InvalidRequest,
+            "experiment ID exceeds 471 UTF-8 bytes",
+        )));
+    }
+    Ok(())
+}
+
+fn write_error(error: ClientError) -> ClientError {
+    if error.message().starts_with(REASON_CAS_OWNERSHIP_LOST) {
+        return error;
+    }
+    ClientError::new(
+        error.kind(),
+        format!("{REASON_TRANSITION_LOG_WRITE_FAILED}: {}", error.message()),
+    )
+}
+
+fn corrupt(message: impl Into<String>) -> ClientError {
+    ClientError::new(ClientErrorKind::DataLoss, message)
+}
+
+fn decode_error(error: DecodeError) -> ClientError {
+    match error {
+        DecodeError::Malformed(message) => corrupt(message),
+        DecodeError::Scope => corrupt("transition metadata experiment mismatch"),
+        DecodeError::Version => corrupt("unsupported transition metadata version"),
+    }
+}
+
+type Stored<T> = Option<(T, MetadataGeneration)>;
+
+async fn read(store: &impl AsyncStore, key: &MetadataKey) -> ClientResult<Stored<Vec<u8>>> {
+    match store
+        .get_metadata(GetMetadataRequest { key: key.clone() })
+        .await
+    {
+        Ok(row) => Ok(Some((row.value, row.generation))),
+        Err(error) if error.kind() == ClientErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn decode_stored<T>(
+    row: Stored<Vec<u8>>,
+    decode: &impl Fn(&[u8]) -> ClientResult<T>,
+) -> ClientResult<Stored<T>> {
+    row.map(|(bytes, generation)| Ok((decode(&bytes)?, generation)))
+        .transpose()
+}
+
+struct Ledger<'a, S> {
+    store: &'a S,
+    retry: &'a RetryPolicy,
+    experiment: &'a str,
+    owner: Option<MetadataGeneration>,
+}
+
+impl<S: AsyncStore> Ledger<'_, S> {
+    async fn check_owner(&self) -> ClientResult<()> {
+        let Some(expected) = self.owner else {
+            return Ok(());
+        };
+        let request = GetMetadataRequest {
+            key: MetadataKey::checkpoint(self.experiment),
+        };
+        match self.store.get_metadata(request).await {
+            Ok(row) if row.generation == expected => Ok(()),
+            Ok(_) => Err(self.lost_owner()),
+            Err(error) if cas_conflict(&error) || error.kind() == ClientErrorKind::NotFound => {
+                Err(self.lost_owner())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn lost_owner(&self) -> ClientError {
+        ClientError::new(
+            ClientErrorKind::FailedPrecondition,
+            format!(
+                "{REASON_CAS_OWNERSHIP_LOST}: transition metadata: checkpoint generation changed"
+            ),
+        )
+    }
+
+    async fn merge<T: Clone + Eq + Serialize>(
+        &self,
+        key: MetadataKey,
+        mut cached: Option<Stored<T>>,
+        decode: impl Fn(&[u8]) -> ClientResult<T>,
+        merge: impl Fn(Option<&T>) -> ClientResult<T>,
+    ) -> ClientResult<(T, MetadataGeneration)> {
+        let mut check_owner = false;
+        for attempt in 0..=self.retry.retry_max {
+            let row = match cached.take() {
+                Some(row) => Ok(row),
+                None => {
+                    let owner = if check_owner {
+                        self.check_owner().await
+                    } else {
+                        Ok(())
+                    };
+                    match owner {
+                        Ok(()) => {
+                            check_owner = false;
+                            match read(self.store, &key).await {
+                                Ok(row) => Ok(decode_stored(row, &decode)?),
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            let error = match row {
+                Ok(row) => {
+                    let value = merge(row.as_ref().map(|(value, _)| value))?;
+                    if let Some((existing, generation)) = &row {
+                        if *existing == value {
+                            return Ok((value, *generation));
+                        }
+                    }
+                    let bytes = postcard::to_allocvec(&value)
+                        .map_err(|error| corrupt(error.to_string()))?;
+                    if bytes.len() > MAX_VALUE_BYTES {
+                        return Err(corrupt("transition metadata exceeds 16 MiB"));
+                    }
+                    let request = PutMetadataRequest {
+                        key: key.clone(),
+                        value: bytes,
+                        expected_generation: row
+                            .as_ref()
+                            .map_or(MetadataExpectation::CreateOnly, |(_, generation)| {
+                                MetadataExpectation::Generation(*generation)
+                            }),
+                    };
+                    match self.store.put_metadata(request).await {
+                        Ok(response) => return Ok((value, response.generation)),
+                        Err(error) if cas_conflict(&error) => {
+                            check_owner = true;
+                            if attempt == self.retry.retry_max {
+                                self.check_owner().await?;
+                                return self.confirm(&key, &decode, &merge, error).await;
+                            }
+                            error
+                        }
+                        Err(error) if is_retryable(&error) && attempt == self.retry.retry_max => {
+                            return self.confirm(&key, &decode, &merge, error).await;
+                        }
+                        Err(error) => error,
+                    }
+                }
+                Err(error) if is_retryable(&error) => error,
+                Err(error) => return Err(error),
+            };
+            if attempt == self.retry.retry_max || (!is_retryable(&error) && !check_owner) {
+                return Err(error);
+            }
+            tokio::time::sleep(self.retry.backoff(attempt)).await;
+        }
+        unreachable!("retry loop returns on its last attempt")
+    }
+
+    async fn confirm<T: Eq>(
+        &self,
+        key: &MetadataKey,
+        decode: &impl Fn(&[u8]) -> ClientResult<T>,
+        merge: &impl Fn(Option<&T>) -> ClientResult<T>,
+        put_error: ClientError,
+    ) -> ClientResult<(T, MetadataGeneration)> {
+        if let Ok(row) = read(self.store, key).await {
+            if let Some((stored, generation)) = decode_stored(row, decode)? {
+                if merge(Some(&stored))? == stored {
+                    return Ok((stored, generation));
+                }
+            }
+        }
+        Err(put_error)
+    }
+}
+
+fn cas_conflict(error: &ClientError) -> bool {
+    matches!(
+        error.kind(),
+        ClientErrorKind::FailedPrecondition | ClientErrorKind::AlreadyExists
+    )
+}
+
+pub(crate) async fn write_format(
+    store: &impl AsyncStore,
+    retry: &RetryPolicy,
+    experiment: &str,
+) -> ClientResult<()> {
+    let marker = TransitionFormatV1 {
+        version: TRANSITION_FORMAT_VERSION,
+        experiment_id: experiment.to_owned(),
+    };
+    Ledger {
+        store,
+        retry,
+        experiment,
+        owner: None,
+    }
+    .merge(
+        MetadataKey::transition_format(experiment),
+        None,
+        |bytes| decode_format(bytes, experiment).map_err(decode_error),
+        |_| Ok(marker.clone()),
+    )
+    .await
+    .map_err(write_error)?;
+    Ok(())
+}
+
+pub(crate) struct BatchCapture {
+    key: MetadataKey,
+    empty: TransitionBatchV1,
+    stored: Stored<TransitionBatchV1>,
+}
+
+impl BatchCapture {
+    pub async fn load(
+        store: &impl AsyncStore,
+        retry: &RetryPolicy,
+        experiment: &str,
+        seq: u64,
+        parent: NodeId,
+    ) -> ClientResult<Self> {
+        let key = MetadataKey::transition_batch(experiment, seq);
+        let row = retry_rpc(retry, || read(store, &key))
+            .await
+            .map_err(write_error)?;
+        let mut capture = Self {
+            key,
+            empty: TransitionBatchV1 {
+                experiment_id: experiment.to_owned(),
+                version: TRANSITION_FORMAT_VERSION,
+                batch_seq: seq,
+                parent,
+                observations: BTreeMap::new(),
+                sealed: false,
+            },
+            stored: None,
+        };
+        capture.stored = decode_stored(row, &|bytes| capture.decode(bytes)).map_err(write_error)?;
+        Ok(capture)
+    }
+
+    fn decode(&self, bytes: &[u8]) -> ClientResult<TransitionBatchV1> {
+        let batch = decode_batch(bytes, &self.empty.experiment_id, self.empty.batch_seq)
+            .map_err(decode_error)?;
+        if batch.parent != self.empty.parent {
+            return Err(corrupt("transition batch parent mismatch"));
+        }
+        Ok(batch)
+    }
+
+    pub fn observations(&self) -> &BTreeMap<u32, DuplicateObservation> {
+        self.stored
+            .as_ref()
+            .map_or(&self.empty.observations, |(batch, _)| &batch.observations)
+    }
+
+    pub fn verify(&self, index: u32, hash: StateHash) -> ClientResult<()> {
+        verify_observation(self.observations(), index, hash).map_err(write_error)
+    }
+
+    pub async fn record(
+        &mut self,
+        store: &impl AsyncStore,
+        retry: &RetryPolicy,
+        owner: Option<MetadataGeneration>,
+        index: u32,
+        hash: StateHash,
+        matched: Option<NodeId>,
+    ) -> ClientResult<Vec<Option<NodeId>>> {
+        self.verify(index, hash)?;
+        let previous = self.observations().get(&index);
+        let emit_unresolved = matched.is_none() && !previous.is_some_and(|obs| obs.saw_unresolved);
+        let emit_match = matched.is_some() && previous.and_then(|obs| obs.matched).is_none();
+        self.merge(store, retry, owner, |batch| {
+            verify_observation(&batch.observations, index, hash)?;
+            let observation = batch
+                .observations
+                .entry(index)
+                .or_insert(DuplicateObservation {
+                    state_hash: hash,
+                    matched: None,
+                    saw_unresolved: false,
+                });
+            observation.saw_unresolved |= matched.is_none();
+            observation.matched = observation.matched.or(matched);
+            Ok(())
+        })
+        .await?;
+        let mut projections = Vec::new();
+        if emit_unresolved {
+            projections.push(None);
+        }
+        if emit_match {
+            projections.push(self.observations()[&index].matched);
+        }
+        Ok(projections)
+    }
+
+    pub async fn seal(
+        &mut self,
+        store: &impl AsyncStore,
+        retry: &RetryPolicy,
+        owner: Option<MetadataGeneration>,
+    ) -> ClientResult<()> {
+        self.merge(store, retry, owner, |batch| {
+            batch.sealed = true;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn merge(
+        &mut self,
+        store: &impl AsyncStore,
+        retry: &RetryPolicy,
+        owner: Option<MetadataGeneration>,
+        change: impl Fn(&mut TransitionBatchV1) -> ClientResult<()>,
+    ) -> ClientResult<()> {
+        let ledger = Ledger {
+            store,
+            retry,
+            experiment: &self.empty.experiment_id,
+            owner,
+        };
+        self.stored = Some(
+            ledger
+                .merge(
+                    self.key.clone(),
+                    Some(self.stored.clone()),
+                    |bytes| self.decode(bytes),
+                    |current| {
+                        let mut batch = current.unwrap_or(&self.empty).clone();
+                        change(&mut batch)?;
+                        Ok(batch)
+                    },
+                )
+                .await
+                .map_err(write_error)?,
+        );
+        Ok(())
+    }
+}
+
+fn verify_observation(
+    observations: &BTreeMap<u32, DuplicateObservation>,
+    index: u32,
+    hash: StateHash,
+) -> ClientResult<()> {
+    if index >= MAX_JOBS
+        || observations
+            .get(&index)
+            .is_some_and(|obs| obs.state_hash != hash)
+    {
+        return Err(corrupt(format!(
+            "transition identity mismatch at slot {index}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_fakes::snapshot_store::InMemorySnapshotStore;
+    use orch_sched::ports::SyncAdapter;
+
+    fn batch(experiment: &str) -> TransitionBatchV1 {
+        TransitionBatchV1 {
+            version: TRANSITION_FORMAT_VERSION,
+            experiment_id: experiment.into(),
+            batch_seq: u64::MAX,
+            parent: NodeId::new(u64::MAX),
+            observations: BTreeMap::new(),
+            sealed: true,
+        }
+    }
+
+    fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+        postcard::to_allocvec(value).unwrap()
+    }
+
+    #[test]
+    fn utf8_key_boundary_and_full_canonical_batch() {
+        let experiment = format!("{}a", "é".repeat(235));
+        let too_long = "é".repeat(236);
+        assert_eq!(
+            MetadataKey::transition_batch(&experiment, u64::MAX)
+                .as_str()
+                .len(),
+            512
+        );
+        assert_eq!(
+            MetadataKey::transition_batch(&too_long, u64::MAX)
+                .as_str()
+                .len(),
+            513
+        );
+        assert!(validate_keys(&experiment).is_ok());
+        assert_eq!(
+            validate_keys(&too_long).unwrap_err().kind(),
+            ClientErrorKind::InvalidRequest
+        );
+        let mut full = batch(&experiment);
+        for index in 0..MAX_JOBS {
+            full.observations.insert(
+                index,
+                DuplicateObservation {
+                    state_hash: StateHash::new([255; 32]),
+                    matched: Some(NodeId::new(u64::MAX)),
+                    saw_unresolved: true,
+                },
+            );
+        }
+        let bytes = encode(&full);
+        assert!(bytes.len() <= 1024 + 128 * MAX_JOBS as usize);
+        assert_eq!(decode_batch(&bytes, &experiment, u64::MAX), Ok(full));
+    }
+
+    #[test]
+    fn rejects_corrupt_and_misaddressed_values() {
+        let mut value = batch("example");
+        let bytes = encode(&value);
+        assert_eq!(
+            decode_batch(&bytes, "other", u64::MAX),
+            Err(DecodeError::Scope)
+        );
+        assert!(decode_batch(&bytes, "example", 0).is_err());
+        assert!(decode_batch(&[255], "example", u64::MAX).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(decode_batch(&trailing, "example", u64::MAX).is_err());
+        value.version = 2;
+        assert!(decode_batch(&encode(&value), "example", u64::MAX).is_err());
+        value.version = 1;
+        let mut observation = DuplicateObservation {
+            state_hash: StateHash::new([1; 32]),
+            matched: None,
+            saw_unresolved: true,
+        };
+        value.observations.insert(256, observation);
+        assert!(decode_batch(&encode(&value), "example", u64::MAX).is_err());
+        value.observations.clear();
+        observation.saw_unresolved = false;
+        value.observations.insert(0, observation);
+        assert!(decode_batch(&encode(&value), "example", u64::MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_repeated_map_keys() {
+        let batch = batch("example");
+        let obs = DuplicateObservation {
+            state_hash: StateHash::new([1; 32]),
+            matched: Some(NodeId::ROOT),
+            saw_unresolved: false,
+        };
+        // Postcard maps and sequences both prefix the ordered entries with a length.
+        let bytes = encode(&(
+            batch.version,
+            batch.experiment_id,
+            batch.batch_seq,
+            batch.parent,
+            vec![(1u32, obs), (1u32, obs)],
+            batch.sealed,
+        ));
+        assert!(matches!(
+            decode_batch(&bytes, "example", u64::MAX),
+            Err(DecodeError::Malformed("noncanonical transition metadata"))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_occurrence_can_resolve_but_preserves_first_match() {
+        let store = SyncAdapter::new(InMemorySnapshotStore::new());
+        let retry = RetryPolicy {
+            job_timeout: std::time::Duration::ZERO,
+            retry_max: 1,
+            backoff_base: std::time::Duration::ZERO,
+        };
+        let mut first = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT)
+            .await
+            .unwrap();
+        let mut second = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT)
+            .await
+            .unwrap();
+        let hash = StateHash::new([1; 32]);
+        assert_eq!(
+            first
+                .record(&store, &retry, None, 0, hash, None)
+                .await
+                .unwrap(),
+            [None]
+        );
+        first.seal(&store, &retry, None).await.unwrap();
+        assert_eq!(
+            second
+                .record(&store, &retry, None, 0, hash, Some(NodeId::ROOT))
+                .await
+                .unwrap(),
+            [Some(NodeId::ROOT)]
+        );
+        assert!(second
+            .record(&store, &retry, None, 0, hash, Some(NodeId::new(2)))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(second.verify(0, StateHash::new([2; 32])).is_err());
+        let batch = &second.stored.unwrap().0;
+        assert!(batch.sealed);
+        assert_eq!(
+            batch.observations[&0],
+            DuplicateObservation {
+                state_hash: hash,
+                matched: Some(NodeId::ROOT),
+                saw_unresolved: true,
+            }
+        );
+    }
+}

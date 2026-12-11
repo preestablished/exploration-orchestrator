@@ -8,6 +8,9 @@ pub mod events;
 pub mod experiment;
 pub mod metrics;
 pub mod service;
+mod transition_log;
+#[cfg(test)]
+extern crate self as orch_server;
 
 use orch_clients::{
     input_synth::ProposeBurstsRequest, snapshot_store::SnapshotStoreClient, ClientResult,

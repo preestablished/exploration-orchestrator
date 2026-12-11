@@ -72,6 +72,7 @@ use crate::{
     config::config_validation_failed_detail,
     events::{self, EventEmitter, PruneReason},
     metrics::{BatchLatencyStage, MetricsRegistry, MetricsStatus},
+    transition_log::{self, BatchCapture},
     SyncStoreAccess,
 };
 
@@ -80,7 +81,7 @@ use crate::{
 use orch_core::runtime_reasons::cataloged_failed_reason;
 pub use orch_core::runtime_reasons::{
     REASON_ARCHIVE_SEQ_MISMATCH, REASON_CAS_OWNERSHIP_LOST, REASON_FINGERPRINT_MISMATCH,
-    REASON_FRONTIER_EXHAUSTED, REASON_RUNTIME_ERROR,
+    REASON_FRONTIER_EXHAUSTED, REASON_RUNTIME_ERROR, REASON_TRANSITION_LOG_WRITE_FAILED,
 };
 
 /// In-process crash lattice (plan D5 Tier 1): every point in the loop where
@@ -393,6 +394,7 @@ where
         crash: Option<Box<dyn CrashPolicy>>,
         metrics: Arc<MetricsRegistry>,
     ) -> ClientResult<(Self, RunnerHandle, StartMode)> {
+        transition_log::validate_keys(&cfg.experiment_id)?;
         let mut cfg = cfg;
         let retry = RetryPolicy::from_scheduling(&cfg.config.scheduling);
         let emitter = EventEmitter::new(sink, cfg.run_id.clone(), cfg.producer_id.clone())
@@ -735,6 +737,7 @@ where
         }])
         .await?;
         self.observe_score(NodeId::ROOT, result.progress_score.get());
+        transition_log::write_format(&self.store, &self.retry, &self.cfg.experiment_id).await?;
         // Initial checkpoint: from here on every crash resumes through
         // §8.2 instead of falling back to a fresh bootstrap over a
         // non-empty store.
@@ -1553,6 +1556,17 @@ where
 
         self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
         self.ensure_checkpoint_owner("node-commit").await?;
+        let mut transition = BatchCapture::load(
+            &self.store,
+            &self.retry,
+            &self.cfg.experiment_id,
+            done.seq,
+            done.parent,
+        )
+        .await?;
+        for (job, result) in scorable.iter().zip(&results) {
+            transition.verify(job.job_idx, result.state_hash)?;
+        }
 
         let rules = CommitRules::from_config(&self.cfg.config);
         let outcome = commit_batch(&mut self.commit_state, done.parent, &children, &rules)
@@ -1666,6 +1680,28 @@ where
                             PruneReason::Duplicate
                         }
                     };
+                    if child_commit.disposition
+                        == CommitDisposition::Discard(DiscardReason::Duplicate)
+                    {
+                        for matched in transition
+                            .record(
+                                &self.store,
+                                &self.retry,
+                                self.ckpt_generation,
+                                job.job_idx,
+                                result.state_hash,
+                                child_commit.duplicate_route,
+                            )
+                            .await?
+                        {
+                            self.emit_duplicate_transition(
+                                &done,
+                                job.job_idx,
+                                result.state_hash,
+                                matched,
+                            );
+                        }
+                    }
                     if let Some(existing) = child_commit.duplicate_route {
                         self.update_node(NodeUpdate {
                             node_id: existing,
@@ -1715,6 +1751,9 @@ where
         }
 
         self.replay_commits(committed_states).await?;
+        transition
+            .seal(&self.store, &self.retry, self.ckpt_generation)
+            .await?;
 
         self.expansions += 1;
         self.commits_since_checkpoint += 1;
@@ -1854,6 +1893,26 @@ where
 
         self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
         self.ensure_checkpoint_owner("node-commit").await?;
+        let mut transition = BatchCapture::load(
+            &self.store,
+            &self.retry,
+            &self.cfg.experiment_id,
+            done.seq,
+            done.parent,
+        )
+        .await?;
+        for (job, result) in scorable.iter().zip(&results) {
+            transition.verify(job.job_idx, result.state_hash)?;
+        }
+
+        for (&index, observation) in transition.observations() {
+            if observation.saw_unresolved {
+                self.emit_duplicate_transition(&done, index, observation.state_hash, None);
+            }
+            if let Some(matched) = observation.matched {
+                self.emit_duplicate_transition(&done, index, observation.state_hash, Some(matched));
+            }
+        }
 
         let rules = CommitRules::from_config(&self.cfg.config);
         let parent = done.parent;
@@ -1967,6 +2026,19 @@ where
                 self.discarded_dup += 1;
                 self.commit_state.cell_mirror.bump(cell);
                 let route = self.commit_state.seen.get(hash);
+                for matched in transition
+                    .record(
+                        &self.store,
+                        &self.retry,
+                        self.ckpt_generation,
+                        job.job_idx,
+                        hash,
+                        route,
+                    )
+                    .await?
+                {
+                    self.emit_duplicate_transition(&done, job.job_idx, hash, matched);
+                }
                 if let Some(existing) = route {
                     if existing != parent {
                         self.commit_state.tree.increment_visits(existing).ok();
@@ -2106,6 +2178,9 @@ where
         }
 
         self.replay_commits(committed_states).await?;
+        transition
+            .seal(&self.store, &self.retry, self.ckpt_generation)
+            .await?;
         self.expansions += 1;
         self.commits_since_checkpoint += 1;
         self.emitter.emit(
@@ -2306,6 +2381,27 @@ where
             .map(|_| ())
     }
 
+    fn emit_duplicate_transition(
+        &mut self,
+        done: &BatchResult,
+        job_idx: u32,
+        hash: orch_core::types::StateHash,
+        matched: Option<NodeId>,
+    ) {
+        self.emitter.emit(
+            self.expansions,
+            "duplicate-transition",
+            events::duplicate_transition_payload(
+                &self.cfg.experiment_id,
+                done.parent,
+                matched,
+                hash,
+                done.seq,
+                job_idx,
+            ),
+        );
+    }
+
     async fn score_batch(
         &mut self,
         client_batch_id: String,
@@ -2321,6 +2417,19 @@ where
         };
         let response = retry_rpc(&self.retry, || scorer.score_batch(request.clone())).await?;
         self.scorer_archive_seq = response.archive_seq;
+        if response.client_batch_id != request.client_batch_id
+            || response.results.len() != request.states.len()
+            || response
+                .results
+                .iter()
+                .zip(&request.states)
+                .any(|(result, input)| result.node_ref != input.node_ref)
+        {
+            return Err(ClientError::new(
+                ClientErrorKind::DataLoss,
+                "ScoreBatch response does not match request",
+            ));
+        }
         Ok(response.results)
     }
 
@@ -2666,3 +2775,7 @@ impl PolicyBox {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "experiment/transition_tests.rs"]
+mod transition_tests;

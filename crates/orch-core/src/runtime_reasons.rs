@@ -21,6 +21,7 @@ pub const REASON_FINGERPRINT_MISMATCH: &str = "synth-fingerprint-mismatch";
 pub const REASON_FRONTIER_EXHAUSTED: &str = "frontier-exhausted";
 pub const REASON_JOB_RETRIES_EXHAUSTED: &str = "job-retries-exhausted";
 pub const REASON_CLASS_MISMATCH: &str = "determinism-class-mismatch";
+pub const REASON_TRANSITION_LOG_WRITE_FAILED: &str = "transition-log-write-failed";
 pub const REASON_RUNTIME_ERROR: &str = "runtime-error";
 
 pub const CATALOG: &[RuntimeReason] = &[
@@ -45,6 +46,10 @@ pub const CATALOG: &[RuntimeReason] = &[
         status: TerminalStatus::Failed,
     },
     RuntimeReason {
+        prefix: REASON_TRANSITION_LOG_WRITE_FAILED,
+        status: TerminalStatus::Failed,
+    },
+    RuntimeReason {
         prefix: REASON_RUNTIME_ERROR,
         status: TerminalStatus::Failed,
     },
@@ -60,6 +65,7 @@ pub const FAILED_REASON_PREFIXES: &[&str] = &[
     REASON_FINGERPRINT_MISMATCH,
     REASON_JOB_RETRIES_EXHAUSTED,
     REASON_CLASS_MISMATCH,
+    REASON_TRANSITION_LOG_WRITE_FAILED,
     REASON_RUNTIME_ERROR,
 ];
 

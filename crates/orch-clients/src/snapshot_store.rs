@@ -347,6 +347,18 @@ impl MetadataKey {
     }
 
     #[must_use]
+    pub fn transition_batch(experiment_id: &str, batch_seq: u64) -> Self {
+        Self(format!(
+            "orch/transitions/v1/{experiment_id}/{batch_seq:020}"
+        ))
+    }
+
+    #[must_use]
+    pub fn transition_format(experiment_id: &str) -> Self {
+        Self(format!("orch/transitions/v1/{experiment_id}/format"))
+    }
+
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }

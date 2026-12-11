@@ -10,7 +10,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use orch_clients::observatory::{EventEnvelope, EventSink, Payload, PayloadValue};
-use orch_core::types::{FiniteF64, NodeId};
+use orch_core::types::{FiniteF64, NodeId, StateHash};
 
 use crate::metrics::MetricsRegistry;
 
@@ -210,6 +210,37 @@ pub fn node_added_payload(
         }
     }
     payload.insert("features".to_owned(), PayloadValue::Map(map));
+    payload
+}
+
+#[must_use]
+pub fn duplicate_transition_payload(
+    experiment_id: &str,
+    parent: NodeId,
+    matched: Option<NodeId>,
+    hash: StateHash,
+    batch_seq: u64,
+    job_idx: u32,
+) -> Payload {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in hash.as_bytes() {
+        write!(&mut hex, "{byte:02x}").expect("writing to String");
+    }
+    let mut payload = Payload::from([
+        (
+            "experiment_id".to_owned(),
+            PayloadValue::Text(experiment_id.to_owned()),
+        ),
+        ("parent_node_id".to_owned(), node_id_value(parent)),
+        ("state_hash".to_owned(), PayloadValue::Text(hex)),
+        ("batch_seq".to_owned(), PayloadValue::U64(batch_seq)),
+        ("job_idx".to_owned(), PayloadValue::U64(u64::from(job_idx))),
+    ]);
+    if let Some(node) = matched {
+        payload.insert("matched_node_id".to_owned(), node_id_value(node));
+    }
     payload
 }
 
