@@ -71,25 +71,21 @@ keys, or a tree edge and a duplicate observation, can share an arc.
 
 In the fake-backed ancestor fixture, the runner keeps B from A and later
 records B→A. Once the runner has stopped, inspect the shared fake store with
-the same config hash used to start it.
+the experiment ID and effective config hash saved before starting it.
 
 ```rust
 use orch_server::loop_analysis::{analyze, load_graph};
 
 let store = world.store.service();
 let store = store.lock().await;
-let input = load_graph(&*store, &cfg.experiment_id, &cfg.config_hash, None)?;
+let input = load_graph(&*store, &experiment_id, &config_hash, None)?;
 let report = analyze(&input);
-assert_eq!(report.coverage.sealed_batch_count, 2);
-assert_eq!(report.counts.resolved_keys, 1);
-assert_eq!(report.counts.distinct_traversal_arcs, 2);
-assert_eq!(report.attractor_candidates[0].members.len(), 2);
-assert!(report.attractor_candidates[0].coverage_incomplete);
 println!("{report:#?}");
 ```
 
-The integration test asserts both members, their node IDs, and the provenance
-of A→B and B→A before printing the report.
+The `ancestor_return_reports_a_two_state_cycle` test asserts two sealed
+batches, one resolved duplicate, and two distinct arcs. It checks both members,
+their node IDs, and the provenance of A→B and B→A before printing the report.
 
 ```sh
 cargo test -p orch-server --test loop_detection -- --nocapture

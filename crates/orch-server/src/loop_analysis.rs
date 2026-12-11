@@ -74,6 +74,7 @@ pub struct Component {
     pub members: Vec<StateHash>,
     pub witness: Option<Vec<WitnessHop>>,
     pub has_unresolved_outgoing: bool,
+    /// Qualifies closure for a terminal component when the scan is incomplete.
     pub coverage_incomplete: bool,
 }
 
@@ -235,7 +236,15 @@ pub fn load_graph<S: SnapshotStoreClient>(
             coverage.missing_batches.push(seq);
             continue;
         };
-        let batch = decode_batch(&bytes, experiment_id, seq).map_err(decode_error)?;
+        let batch = decode_batch(&bytes, experiment_id, seq).map_err(|error| match error {
+            DecodeError::Scope => LoopAnalysisError::Scope,
+            DecodeError::Malformed(message) => {
+                LoopAnalysisError::Malformed(format!("batch {seq}: {message}"))
+            }
+            DecodeError::Version => LoopAnalysisError::Malformed(format!(
+                "batch {seq}: unsupported transition metadata version"
+            )),
+        })?;
         if !nodes.contains_key(&batch.parent) {
             return Err(LoopAnalysisError::DanglingEndpoint(batch.parent));
         }
@@ -492,6 +501,11 @@ fn strongly_connected(edges: &Edges) -> (Vec<Vec<usize>>, Vec<usize>) {
         components.push(members);
     }
     components.sort_unstable_by_key(|members| members[0]);
+    for (index, members) in components.iter().enumerate() {
+        for &vertex in members {
+            membership[vertex] = index;
+        }
+    }
     (components, membership)
 }
 

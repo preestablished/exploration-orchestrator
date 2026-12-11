@@ -71,12 +71,7 @@ pub(crate) fn decode_format(
     experiment: &str,
 ) -> Result<TransitionFormatV1, DecodeError> {
     let marker: TransitionFormatV1 = decode(bytes)?;
-    if marker.experiment_id != experiment {
-        return Err(DecodeError::Scope);
-    }
-    if marker.version != TRANSITION_FORMAT_VERSION {
-        return Err(DecodeError::Version);
-    }
+    check_header(marker.version, &marker.experiment_id, experiment)?;
     Ok(marker)
 }
 
@@ -86,34 +81,48 @@ pub(crate) fn decode_batch(
     seq: u64,
 ) -> Result<TransitionBatchV1, DecodeError> {
     let batch: TransitionBatchV1 = decode(bytes)?;
-    if batch.experiment_id != experiment {
-        return Err(DecodeError::Scope);
+    check_header(batch.version, &batch.experiment_id, experiment)?;
+    if batch.batch_seq != seq {
+        return Err(DecodeError::Malformed("transition batch sequence mismatch"));
     }
-    if batch.version != TRANSITION_FORMAT_VERSION
-        || batch.batch_seq != seq
-        || batch.observations.len() > MAX_JOBS as usize
-        || batch.observations.iter().any(|(&index, observation)| {
-            index >= MAX_JOBS || (observation.matched.is_none() && !observation.saw_unresolved)
-        })
+    if batch.observations.len() > MAX_JOBS as usize
+        || batch.observations.keys().any(|&index| index >= MAX_JOBS)
     {
         return Err(DecodeError::Malformed(
-            "invalid transition batch identity or observation",
+            "transition batch job index out of bounds",
+        ));
+    }
+    if batch
+        .observations
+        .values()
+        .any(|observation| observation.matched.is_none() && !observation.saw_unresolved)
+    {
+        return Err(DecodeError::Malformed(
+            "unmatched transition missing unresolved history",
         ));
     }
     Ok(batch)
 }
 
+fn check_header(version: u8, experiment_id: &str, expected: &str) -> Result<(), DecodeError> {
+    if experiment_id != expected {
+        return Err(DecodeError::Scope);
+    }
+    if version != TRANSITION_FORMAT_VERSION {
+        return Err(DecodeError::Version);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_keys(experiment: &str) -> ClientResult<()> {
-    if [
-        MetadataKey::transition_batch(experiment, 0),
-        MetadataKey::transition_format(experiment),
-    ]
-    .iter()
-    .any(|key| key.as_str().len() > MAX_KEY_BYTES)
-    {
+    let batch_key = MetadataKey::transition_batch(experiment, u64::MAX);
+    let marker_key = MetadataKey::transition_format(experiment);
+    let longest = batch_key.as_str().len().max(marker_key.as_str().len());
+    if longest > MAX_KEY_BYTES {
+        let max_experiment_bytes = MAX_KEY_BYTES.saturating_sub(longest - experiment.len());
         return Err(write_error(ClientError::new(
             ClientErrorKind::InvalidRequest,
-            "experiment ID exceeds 471 UTF-8 bytes",
+            format!("experiment ID exceeds {max_experiment_bytes} UTF-8 bytes"),
         )));
     }
     Ok(())
@@ -162,6 +171,11 @@ fn decode_stored<T>(
         .transpose()
 }
 
+enum MergeRead<T> {
+    Cached(Stored<T>),
+    Load { after_conflict: bool },
+}
+
 struct Ledger<'a, S> {
     store: &'a S,
     retry: &'a RetryPolicy,
@@ -196,79 +210,73 @@ impl<S: AsyncStore> Ledger<'_, S> {
         )
     }
 
-    async fn merge<T: Clone + Eq + Serialize>(
+    async fn reload(
+        &self,
+        key: &MetadataKey,
+        after_conflict: bool,
+    ) -> ClientResult<Stored<Vec<u8>>> {
+        if after_conflict {
+            self.check_owner().await?;
+        }
+        read(self.store, key).await
+    }
+
+    async fn merge<T: Eq + Serialize>(
         &self,
         key: MetadataKey,
-        mut cached: Option<Stored<T>>,
+        mut next_read: MergeRead<T>,
         decode: impl Fn(&[u8]) -> ClientResult<T>,
         merge: impl Fn(Option<&T>) -> ClientResult<T>,
     ) -> ClientResult<(T, MetadataGeneration)> {
-        let mut check_owner = false;
         for attempt in 0..=self.retry.retry_max {
-            let row = match cached.take() {
-                Some(row) => Ok(row),
-                None => {
-                    let owner = if check_owner {
-                        self.check_owner().await
-                    } else {
-                        Ok(())
-                    };
-                    match owner {
-                        Ok(()) => match read(self.store, &key).await {
-                            Ok(row) => {
-                                check_owner = false;
-                                Ok(decode_stored(row, &decode)?)
-                            }
-                            Err(error) => Err(error),
-                        },
-                        Err(error) => Err(error),
+            let row = match next_read {
+                MergeRead::Cached(row) => row,
+                MergeRead::Load { after_conflict } => match self.reload(&key, after_conflict).await
+                {
+                    Ok(row) => decode_stored(row, &decode)?,
+                    Err(error) if is_retryable(&error) && attempt < self.retry.retry_max => {
+                        next_read = MergeRead::Load { after_conflict };
+                        tokio::time::sleep(self.retry.backoff(attempt)).await;
+                        continue;
                     }
-                }
+                    Err(error) => return Err(error),
+                },
             };
-            let error = match row {
-                Ok(row) => {
-                    let value = merge(row.as_ref().map(|(value, _)| value))?;
-                    if let Some((existing, generation)) = &row {
-                        if *existing == value {
-                            return Ok((value, *generation));
-                        }
-                    }
-                    let bytes = postcard::to_allocvec(&value)
-                        .map_err(|error| corrupt(error.to_string()))?;
-                    if bytes.len() > MAX_VALUE_BYTES {
-                        return Err(corrupt("transition metadata exceeds 16 MiB"));
-                    }
-                    let request = PutMetadataRequest {
-                        key: key.clone(),
-                        value: bytes,
-                        expected_generation: row
-                            .as_ref()
-                            .map_or(MetadataExpectation::CreateOnly, |(_, generation)| {
-                                MetadataExpectation::Generation(*generation)
-                            }),
-                    };
-                    match self.store.put_metadata(request).await {
-                        Ok(response) => return Ok((value, response.generation)),
-                        Err(error) if cas_conflict(&error) => {
-                            check_owner = true;
-                            if attempt == self.retry.retry_max {
-                                self.check_owner().await?;
-                                return self.confirm(&key, &decode, &merge, error).await;
-                            }
-                            error
-                        }
-                        Err(error) if is_retryable(&error) && attempt == self.retry.retry_max => {
-                            return self.confirm(&key, &decode, &merge, error).await;
-                        }
-                        Err(error) => error,
-                    }
+            let value = merge(row.as_ref().map(|(value, _)| value))?;
+            if let Some((existing, generation)) = &row {
+                if *existing == value {
+                    return Ok((value, *generation));
                 }
-                Err(error) if is_retryable(&error) => error,
-                Err(error) => return Err(error),
+            }
+            let bytes =
+                postcard::to_allocvec(&value).map_err(|error| corrupt(error.to_string()))?;
+            if bytes.len() > MAX_VALUE_BYTES {
+                return Err(corrupt("transition metadata exceeds 16 MiB"));
+            }
+            let request = PutMetadataRequest {
+                key: key.clone(),
+                value: bytes,
+                expected_generation: row
+                    .as_ref()
+                    .map_or(MetadataExpectation::CreateOnly, |(_, generation)| {
+                        MetadataExpectation::Generation(*generation)
+                    }),
             };
-            if attempt == self.retry.retry_max || (!is_retryable(&error) && !check_owner) {
+            let error = match self.store.put_metadata(request).await {
+                Ok(response) => return Ok((value, response.generation)),
+                Err(error) => error,
+            };
+            let after_conflict = cas_conflict(&error);
+            if !after_conflict && !is_retryable(&error) {
                 return Err(error);
             }
+            if attempt == self.retry.retry_max {
+                if after_conflict {
+                    self.check_owner().await?;
+                }
+                return self.confirm(&key, &decode, &merge, error).await;
+            }
+            next_read = MergeRead::Load { after_conflict };
             tokio::time::sleep(self.retry.backoff(attempt)).await;
         }
         unreachable!("retry loop returns on its last attempt")
@@ -316,7 +324,9 @@ pub(crate) async fn write_format(
     }
     .merge(
         MetadataKey::transition_format(experiment),
-        None,
+        MergeRead::Load {
+            after_conflict: false,
+        },
         |bytes| decode_format(bytes, experiment).map_err(decode_error),
         |_| Ok(marker.clone()),
     )
@@ -408,8 +418,8 @@ impl BatchCapture {
                 .entry(index)
                 .or_insert(DuplicateObservation {
                     state_hash: hash,
-                    matched: None,
-                    saw_unresolved: false,
+                    matched,
+                    saw_unresolved: matched.is_none(),
                 });
             observation.saw_unresolved |= matched.is_none();
             observation.matched = observation.matched.or(matched);
@@ -456,7 +466,7 @@ impl BatchCapture {
             ledger
                 .merge(
                     self.key.clone(),
-                    Some(self.stored.clone()),
+                    MergeRead::Cached(self.stored.clone()),
                     |bytes| self.decode(bytes),
                     |current| {
                         let mut batch = current.unwrap_or(&self.empty).clone();

@@ -1,4 +1,6 @@
-//! Legacy node and event transcript for pinned baseline comparison.
+//! Emits the transcript for the pinned baseline diff in the loop-detection
+//! execution handoff. Run this same fixture on both revisions and diff the
+//! tagged node and event lines.
 
 mod support;
 

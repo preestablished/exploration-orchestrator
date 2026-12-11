@@ -105,22 +105,26 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         depth: 6,
         ..root.clone()
     };
-    assert!(matches!(
+    assert_eq!(
         validate_tree(EXPERIMENT_ID, &[root.clone(), row_a, row_b]),
-        Err(LoopAnalysisError::Malformed(_))
-    ));
+        Err(LoopAnalysisError::Malformed(
+            "invalid node parent or depth".into()
+        ))
+    );
     let second_root = NodeMeta {
         node_id: a,
         ..root.clone()
     };
-    assert!(matches!(
+    assert_eq!(
         validate_tree(EXPERIMENT_ID, &[root.clone(), second_root]),
-        Err(LoopAnalysisError::Malformed(_))
-    ));
-    assert!(matches!(
+        Err(LoopAnalysisError::Malformed(
+            "invalid node parent or depth".into()
+        ))
+    );
+    assert_eq!(
         validate_tree(EXPERIMENT_ID, &[root.clone(), root.clone()]),
-        Err(LoopAnalysisError::Malformed(_))
-    ));
+        Err(LoopAnalysisError::Malformed("duplicate node ID".into()))
+    );
     let wrong_experiment = NodeMeta {
         experiment_id: "other".into(),
         ..root.clone()

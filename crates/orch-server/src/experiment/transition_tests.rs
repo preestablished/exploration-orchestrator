@@ -8,7 +8,7 @@ use crate::test_support::{
     config_hash, runner_config, sources, FakeWorld, SharedSink, EXPERIMENT_ID,
 };
 use loop_fixture::{ScriptedScorer, Verdict};
-use orch_clients::observatory::PayloadValue;
+use orch_clients::{observatory::PayloadValue, snapshot_store::GetNodeRequest};
 use orch_fakes::grid::GridWorld;
 use orch_sched::ports::SyncAdapter;
 
@@ -105,12 +105,21 @@ async fn transition_log_fast_reordering_reclassifies_a_sealed_regression_on_repl
             )
             .await
             .unwrap();
-        assert_eq!(runner.discarded_regression, 1);
     }
-    assert_eq!(
-        runner.commit_state.tree.get(NodeId::new(3)).unwrap().parent,
-        Some(p)
-    );
+    let kept = world
+        .store
+        .get_node(GetNodeRequest {
+            experiment_id: EXPERIMENT_ID.into(),
+            node_id: NodeId::new(3),
+        })
+        .await
+        .unwrap()
+        .node;
+    assert_eq!(kept.parent_node_id, Some(p));
+    assert!(sink.0.lock().unwrap().events().iter().any(|event| {
+        event.event_type == "node-pruned"
+            && event.payload == events::node_pruned_payload(q, PruneReason::Regression, None)
+    }));
 
     let check_stored = |seq| {
         let store = world.store.clone();

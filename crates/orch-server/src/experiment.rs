@@ -330,11 +330,12 @@ where
     goal_nodes: Vec<NodeId>,
     best_node: Option<NodeId>,
     discarded_dup: u64,
-    final_checkpoint_safe: bool,
     discarded_regression: u64,
     guest_instructions_used: u64,
     scorer_archive_seq: u64,
     ckpt_generation: Option<MetadataGeneration>,
+    final_checkpoint_safe: bool,
+    pending_scorer_commits: Vec<CommittedState>,
     checkpointed_batch_seq: u64,
     /// Lowest WAL seq that may still exist (truncation cursor).
     wal_floor: u64,
@@ -530,11 +531,12 @@ where
             goal_nodes: Vec::new(),
             best_node: None,
             discarded_dup: 0,
-            final_checkpoint_safe: true,
             discarded_regression: 0,
             guest_instructions_used: 0,
             scorer_archive_seq: 0,
             ckpt_generation: None,
+            final_checkpoint_safe: true,
+            pending_scorer_commits: Vec::new(),
             checkpointed_batch_seq: 0,
             wal_floor: 0,
             commits_since_checkpoint: 0,
@@ -614,17 +616,28 @@ where
     }
 
     fn publish_status(&self) {
+        let confirmed_nodes = self.runtimes.len() as u64;
+        let frontier_size = if self.final_checkpoint_safe {
+            self.commit_state.frontier.len() as u64
+        } else {
+            self.commit_state
+                .frontier
+                .deterministic_entries()
+                .into_iter()
+                .filter(|id| self.runtimes.contains_key(id))
+                .count() as u64
+        };
         let _ = self.status_tx.send(StatusSnapshot {
             state: self.status,
             expansions: self.expansions,
-            nodes: self.commit_state.tree.len() as u64,
+            nodes: confirmed_nodes,
             best_score: self.best_score,
             best_node: self.best_node,
             batch_seq: self.batch_seq,
             checkpointed_batch_seq: self.checkpointed_batch_seq,
             escalation_level: self.ladder.level().get(),
             expansions_since_improvement: self.stall.observations_since_improvement(),
-            frontier_size: self.commit_state.frontier.len() as u64,
+            frontier_size,
             children_discarded_dup: self.discarded_dup,
             children_discarded_regression: self.discarded_regression,
             guest_instructions_used: self.guest_instructions_used,
@@ -633,11 +646,11 @@ where
         });
         self.metrics.update_status(MetricsStatus {
             expansions_total: self.expansions,
-            nodes_kept: self.commit_state.tree.len() as u64,
+            nodes_kept: confirmed_nodes,
             nodes_dup: self.discarded_dup,
             nodes_regression: self.discarded_regression,
             best_score: self.best_score.unwrap_or_default(),
-            frontier_size: self.commit_state.frontier.len() as u64,
+            frontier_size,
             archive_cells: 0,
             escalation_level: self.ladder.level().get(),
             slot_utilization: 0.0,
@@ -733,11 +746,11 @@ where
         };
         retry_rpc(&self.retry, || store.create_node(request.clone())).await?;
 
-        self.replay_commits(vec![CommittedState {
+        self.pending_scorer_commits.push(CommittedState {
             state_hash: result.state_hash,
             cell_key: result.novelty_detail.cell_key,
-        }])
-        .await?;
+        });
+        self.replay_pending_commits().await?;
         self.observe_score(NodeId::ROOT, result.progress_score.get());
         transition_log::write_format(&self.store, &self.retry, &self.cfg.experiment_id).await?;
         // Initial checkpoint: from here on every crash resumes through
@@ -924,7 +937,8 @@ where
         // Post-checkpoint states may be replayed again when their WAL batch
         // re-commits below; ReplayCommits is idempotent (seen-set inserts),
         // which the scorer contract guarantees and the fakes implement.
-        self.replay_commits(post_checkpoint).await?;
+        self.pending_scorer_commits = post_checkpoint;
+        self.replay_pending_commits().await?;
 
         // Step 6: synth fingerprint assert (bring-up already ran).
         if checkpoint.synth_config_fingerprint != [0u8; 32] {
@@ -1101,7 +1115,7 @@ where
         Ok(RunOutcome {
             state: self.status,
             expansions: self.expansions,
-            nodes: self.commit_state.tree.len() as u64,
+            nodes: self.runtimes.len() as u64,
             best_score: self.best_score,
             goal_nodes: self.goal_nodes.clone(),
             failure_reason: self.failure_reason.clone(),
@@ -1577,7 +1591,6 @@ where
 
         // Store writes + events per the commit rules.
         let ts = self.expansions;
-        let mut committed_states = Vec::new();
         let mut committed_count = 0u64;
         let mut discarded_count = 0u64;
         let mut best_committed: Option<(NodeId, f64)> = None;
@@ -1587,18 +1600,14 @@ where
             }
             let result = &results[index];
             if let Some(duplicate) = child.duplicate_commit(&self.commit_state.seen) {
-                if let Err(error) = self
-                    .record_duplicate(
-                        &mut transition,
-                        &done,
-                        job.job_idx,
-                        result.state_hash,
-                        duplicate.duplicate_route,
-                    )
-                    .await
-                {
-                    return Err(self.finish_failed_capture(error, committed_states).await);
-                }
+                self.record_duplicate(
+                    &mut transition,
+                    &done,
+                    job.job_idx,
+                    result.state_hash,
+                    duplicate.duplicate_route,
+                )
+                .await?;
             }
             let child_commit = batch
                 .apply_child(&mut self.commit_state, child)
@@ -1616,7 +1625,7 @@ where
                     self.create_child_node(node_id, done.parent, job, result, status)
                         .await?;
                     self.crash_check(CrashPoint::AfterCreateNode)?;
-                    committed_states.push(CommittedState {
+                    self.pending_scorer_commits.push(CommittedState {
                         state_hash: payload.state_hash,
                         cell_key: payload.cell,
                     });
@@ -1743,7 +1752,7 @@ where
             );
         }
 
-        self.replay_commits(committed_states).await?;
+        self.replay_pending_commits().await?;
         transition
             .seal(&self.store, &self.retry, self.ckpt_generation)
             .await?;
@@ -1912,7 +1921,6 @@ where
         let parent = done.parent;
         let parent_score_value = parent_score(&self.commit_state, parent);
         let ts = self.expansions;
-        let mut committed_states = Vec::new();
         let mut committed_count = 0u64;
         let mut discarded_count = 0u64;
         let mut best_committed: Option<(NodeId, f64)> = None;
@@ -1936,7 +1944,7 @@ where
                 if adopted {
                     all_duplicate = false;
                     committed_count += 1;
-                    committed_states.push(CommittedState {
+                    self.pending_scorer_commits.push(CommittedState {
                         state_hash: hash,
                         cell_key: cell,
                     });
@@ -1997,7 +2005,7 @@ where
                         self.crash_check(CrashPoint::AfterCreateNode)?;
                         self.register_committed_child(node_id, job, hash, cell);
                         committed_count += 1;
-                        committed_states.push(CommittedState {
+                        self.pending_scorer_commits.push(CommittedState {
                             state_hash: hash,
                             cell_key: cell,
                         });
@@ -2017,12 +2025,8 @@ where
 
             if duplicate {
                 let route = self.commit_state.seen.get(hash);
-                if let Err(error) = self
-                    .record_duplicate(&mut transition, &done, job.job_idx, hash, route)
-                    .await
-                {
-                    return Err(self.finish_failed_capture(error, committed_states).await);
-                }
+                self.record_duplicate(&mut transition, &done, job.job_idx, hash, route)
+                    .await?;
                 discarded_count += 1;
                 self.discarded_dup += 1;
                 self.commit_state.cell_mirror.bump(cell);
@@ -2092,7 +2096,7 @@ where
             self.crash_check(CrashPoint::AfterCreateNode)?;
             self.register_committed_child(node_id, job, hash, cell);
             committed_count += 1;
-            committed_states.push(CommittedState {
+            self.pending_scorer_commits.push(CommittedState {
                 state_hash: hash,
                 cell_key: cell,
             });
@@ -2164,7 +2168,7 @@ where
             );
         }
 
-        self.replay_commits(committed_states).await?;
+        self.replay_pending_commits().await?;
         transition
             .seal(&self.store, &self.retry, self.ckpt_generation)
             .await?;
@@ -2315,7 +2319,7 @@ where
     ) -> ClientResult<()> {
         // Callers assign the child in memory before creating its row. Keep
         // the prior checkpoint and WAL if the store cannot confirm that row.
-        let checkpoint_was_safe = std::mem::take(&mut self.final_checkpoint_safe);
+        self.final_checkpoint_safe = false;
         let capture = job.capture.as_ref().expect("scorable job has a capture");
         let mut attrs = OrchNodeAttrsV1::new(
             capture.machine_config_hash,
@@ -2392,7 +2396,7 @@ where
             Ok(())
         });
         verified?;
-        self.final_checkpoint_safe = checkpoint_was_safe;
+        self.final_checkpoint_safe = true;
         Ok(())
     }
 
@@ -2429,27 +2433,6 @@ where
             self.emit_duplicate_transition(done, index, hash, matched);
         }
         Ok(())
-    }
-
-    async fn finish_failed_capture(
-        &mut self,
-        error: ClientError,
-        committed: Vec<CommittedState>,
-    ) -> ClientError {
-        if !error.message().starts_with(REASON_CAS_OWNERSHIP_LOST) {
-            // Finish scorer bookkeeping for the durable prefix before checkpointing it.
-            if let Err(repair) = self.replay_commits(committed).await {
-                self.final_checkpoint_safe = false;
-                return ClientError::new(
-                    error.kind(),
-                    format!(
-                        "{}; scorer replay of durable prefix failed: {repair}",
-                        error.message(),
-                    ),
-                );
-            }
-        }
-        error
     }
 
     fn emit_duplicate_transition(
@@ -2504,18 +2487,23 @@ where
         Ok(response.results)
     }
 
-    async fn replay_commits(&mut self, states: Vec<CommittedState>) -> ClientResult<()> {
-        if states.is_empty() {
+    async fn replay_pending_commits(&mut self) -> ClientResult<()> {
+        if self.pending_scorer_commits.is_empty() {
             return Ok(());
         }
         let scorer = self.scorer.clone();
         let request = ReplayCommitsRequest {
             experiment_id: self.cfg.experiment_id.clone(),
-            states,
+            states: std::mem::take(&mut self.pending_scorer_commits),
         };
-        retry_rpc(&self.retry, || scorer.replay_commits(request.clone()))
-            .await
-            .map(|_| ())
+        if let Err(error) = retry_rpc(&self.retry, || scorer.replay_commits(request.clone())).await
+        {
+            // ReplayCommits is idempotent. Keep the confirmed prefix available
+            // for terminal checkpoint recovery if a response could not be confirmed.
+            self.pending_scorer_commits = request.states;
+            return Err(error);
+        }
+        Ok(())
     }
 
     // ── checkpoint (§8 lockstep) ────────────────────────────────────────────
@@ -2548,6 +2536,7 @@ where
         // upstream for pause/stop paths).
         let checkpoint_id = format!("ckpt-{}", self.expansions);
         self.crash_check(CrashPoint::BeforeCheckpointArchive)?;
+        self.replay_pending_commits().await?;
         let scorer = self.scorer.clone();
         let archive_request = CheckpointArchiveRequest {
             experiment_id: self.cfg.experiment_id.clone(),
