@@ -1,0 +1,26 @@
+{
+  "opus": {
+    "status": "complete",
+    "requested_model": "opus",
+    "reported_model": "claude-opus-5-5",
+    "prompt_sha256": "e2ad18b3f4c7efb24a14eee5ca35c019ef7960cb1544aeab82e8f4d062372450",
+    "exit_code": 0,
+    "duration_seconds": 246.05
+  },
+  "sol": {
+    "status": "complete",
+    "requested_model": "gpt-6.1-sol",
+    "reported_model": null,
+    "prompt_sha256": "e2ad18b3f4c7efb24a14eee5ca35c019ef7960cb1544aeab82e8f4d062372450",
+    "exit_code": 0,
+    "duration_seconds": 161.32
+  },
+  "grok": {
+    "status": "complete",
+    "requested_model": "grok-4.7",
+    "reported_model": "grok-4.7",
+    "prompt_sha256": "e2ad18b3f4c7efb24a14eee5ca35c019ef7960cb1544aeab82e8f4d062372450",
+    "exit_code": 0,
+    "duration_seconds": 345.5
+  }
+}
