@@ -690,6 +690,38 @@ mod tests {
     }
 
     #[test]
+    fn witness_chooses_first_successor_and_first_shortest_return() {
+        let input = graph(
+            vec![
+                node(0, None),
+                node(1, Some(0)),
+                node(2, Some(1)),
+                node(3, Some(1)),
+                node(4, Some(0)),
+            ],
+            vec![
+                observation(1, 2, Some(0), false),
+                observation(2, 3, Some(0), false),
+                observation(3, 4, Some(0), false),
+            ],
+        );
+        let report = analyze(&input);
+        assert_eq!(report.cyclic_sccs.len(), 1);
+        let hops: Vec<_> = report.cyclic_sccs[0]
+            .witness
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|hop| (hop.from, hop.to))
+            .collect();
+        assert_eq!(
+            hops,
+            [(hash(0), hash(1)), (hash(1), hash(2)), (hash(2), hash(0))]
+        );
+        verify_witnesses(&input, &report);
+    }
+
+    #[test]
     fn isolated_singleton_is_terminal_and_acyclic() {
         let report = analyze(&graph(vec![node(2, None)], vec![]));
         assert_eq!(report.terminal_sccs[0].members, [hash(2)]);

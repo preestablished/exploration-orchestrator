@@ -214,13 +214,13 @@ impl<S: AsyncStore> Ledger<'_, S> {
                         Ok(())
                     };
                     match owner {
-                        Ok(()) => {
-                            check_owner = false;
-                            match read(self.store, &key).await {
-                                Ok(row) => Ok(decode_stored(row, &decode)?),
-                                Err(error) => Err(error),
+                        Ok(()) => match read(self.store, &key).await {
+                            Ok(row) => {
+                                check_owner = false;
+                                Ok(decode_stored(row, &decode)?)
                             }
-                        }
+                            Err(error) => Err(error),
+                        },
                         Err(error) => Err(error),
                     }
                 }
@@ -329,6 +329,7 @@ pub(crate) struct BatchCapture {
     key: MetadataKey,
     empty: TransitionBatchV1,
     stored: Stored<TransitionBatchV1>,
+    scorable_hashes: BTreeMap<u32, StateHash>,
 }
 
 impl BatchCapture {
@@ -338,7 +339,12 @@ impl BatchCapture {
         experiment: &str,
         seq: u64,
         parent: NodeId,
+        scorable_hashes: impl IntoIterator<Item = (u32, StateHash)>,
     ) -> ClientResult<Self> {
+        let scorable_hashes: BTreeMap<_, _> = scorable_hashes.into_iter().collect();
+        if scorable_hashes.keys().any(|&index| index >= MAX_JOBS) {
+            return Err(write_error(corrupt("transition job index out of range")));
+        }
         let key = MetadataKey::transition_batch(experiment, seq);
         let row = retry_rpc(retry, || read(store, &key))
             .await
@@ -354,6 +360,7 @@ impl BatchCapture {
                 sealed: false,
             },
             stored: None,
+            scorable_hashes,
         };
         capture.stored = decode_stored(row, &|bytes| capture.decode(bytes)).map_err(write_error)?;
         Ok(capture)
@@ -364,6 +371,9 @@ impl BatchCapture {
             .map_err(decode_error)?;
         if batch.parent != self.empty.parent {
             return Err(corrupt("transition batch parent mismatch"));
+        }
+        for (&index, &hash) in &self.scorable_hashes {
+            verify_observation(&batch.observations, index, hash)?;
         }
         Ok(batch)
     }
@@ -596,30 +606,39 @@ mod tests {
             retry_max: 1,
             backoff_base: std::time::Duration::ZERO,
         };
-        let mut first = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT)
+        let owner = store
+            .put_metadata(PutMetadataRequest {
+                key: MetadataKey::checkpoint("example"),
+                value: vec![1],
+                expected_generation: MetadataExpectation::CreateOnly,
+            })
+            .await
+            .unwrap()
+            .generation;
+        let mut first = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [])
             .await
             .unwrap();
-        let mut second = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT)
+        let mut second = BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [])
             .await
             .unwrap();
         let hash = StateHash::new([1; 32]);
         assert_eq!(
             first
-                .record(&store, &retry, None, 0, hash, None)
+                .record(&store, &retry, Some(owner), 0, hash, None)
                 .await
                 .unwrap(),
             [None]
         );
-        first.seal(&store, &retry, None).await.unwrap();
+        first.seal(&store, &retry, Some(owner)).await.unwrap();
         assert_eq!(
             second
-                .record(&store, &retry, None, 0, hash, Some(NodeId::ROOT))
+                .record(&store, &retry, Some(owner), 0, hash, Some(NodeId::ROOT))
                 .await
                 .unwrap(),
             [Some(NodeId::ROOT)]
         );
         assert!(second
-            .record(&store, &retry, None, 0, hash, Some(NodeId::new(2)))
+            .record(&store, &retry, Some(owner), 0, hash, Some(NodeId::new(2)))
             .await
             .unwrap()
             .is_empty());
@@ -634,5 +653,199 @@ mod tests {
                 saw_unresolved: true,
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conflict_reread_checks_every_active_hash_before_putting() {
+        let store = SyncAdapter::new(InMemorySnapshotStore::new());
+        let retry = immediate_retry();
+        let hash = StateHash::new([1; 32]);
+        let seq = u64::MAX;
+        let parent = NodeId::new(u64::MAX);
+        let mut pending = BatchCapture::load(
+            &store,
+            &retry,
+            "example",
+            seq,
+            parent,
+            [(0, hash), (1, hash)],
+        )
+        .await
+        .unwrap();
+        let mut competing = batch("example");
+        competing.observations.insert(
+            1,
+            DuplicateObservation {
+                state_hash: StateHash::new([2; 32]),
+                matched: None,
+                saw_unresolved: true,
+            },
+        );
+        let key = MetadataKey::transition_batch("example", seq);
+        let bytes = encode(&competing);
+        let response = store
+            .put_metadata(PutMetadataRequest {
+                key: key.clone(),
+                value: bytes.clone(),
+                expected_generation: MetadataExpectation::CreateOnly,
+            })
+            .await
+            .unwrap();
+
+        let error = pending
+            .record(&store, &retry, None, 0, hash, Some(parent))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ClientErrorKind::DataLoss);
+        assert!(error.message().contains("slot 1"));
+        let row = store
+            .get_metadata(GetMetadataRequest { key })
+            .await
+            .unwrap();
+        assert_eq!(row.value, bytes);
+        assert_eq!(row.generation, response.generation);
+    }
+
+    fn immediate_retry() -> RetryPolicy {
+        RetryPolicy {
+            job_timeout: std::time::Duration::ZERO,
+            retry_max: 2,
+            backoff_base: std::time::Duration::ZERO,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ownership_check_stays_pending_after_failed_conflict_reread() {
+        use orch_clients::snapshot_store::*;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+
+        struct TakeoverStore {
+            inner: Mutex<InMemorySnapshotStore>,
+            takeover_on_read: AtomicBool,
+        }
+
+        macro_rules! forward {
+            ($method:ident, $receiver:ty, $request:ty, $response:ty) => {
+                fn $method(self: $receiver, request: $request) -> ClientResult<$response> {
+                    self.inner.lock().unwrap().$method(request)
+                }
+            };
+        }
+
+        impl SnapshotStoreClient for TakeoverStore {
+            forward!(
+                create_node,
+                &mut Self,
+                CreateNodeRequest,
+                CreateNodeResponse
+            );
+            forward!(
+                update_nodes,
+                &mut Self,
+                UpdateNodesRequest,
+                UpdateNodesResponse
+            );
+            forward!(get_node, &Self, GetNodeRequest, GetNodeResponse);
+            forward!(get_children, &Self, GetChildrenRequest, GetChildrenResponse);
+            forward!(get_path, &Self, GetPathRequest, GetPathResponse);
+            forward!(query_nodes, &Self, QueryNodesRequest, QueryNodesResponse);
+            forward!(
+                put_metadata,
+                &mut Self,
+                PutMetadataRequest,
+                PutMetadataResponse
+            );
+            forward!(
+                delete_metadata,
+                &mut Self,
+                DeleteMetadataRequest,
+                DeleteMetadataResponse
+            );
+            forward!(
+                prune_subtree,
+                &mut Self,
+                PruneSubtreeRequest,
+                PruneSubtreeResponse
+            );
+
+            fn get_metadata(
+                &self,
+                request: GetMetadataRequest,
+            ) -> ClientResult<GetMetadataResponse> {
+                let mut inner = self.inner.lock().unwrap();
+                if request.key == MetadataKey::transition_batch("example", u64::MAX)
+                    && self.takeover_on_read.swap(false, Ordering::Relaxed)
+                {
+                    inner.put_metadata(PutMetadataRequest {
+                        key: MetadataKey::checkpoint("example"),
+                        value: vec![2],
+                        expected_generation: MetadataExpectation::Unconditional,
+                    })?;
+                    return Err(ClientError::new(
+                        ClientErrorKind::Unavailable,
+                        "scripted failed transition reread",
+                    ));
+                }
+                inner.get_metadata(request)
+            }
+        }
+
+        let store = SyncAdapter::new(TakeoverStore {
+            inner: Mutex::new(InMemorySnapshotStore::new()),
+            takeover_on_read: AtomicBool::new(false),
+        });
+        let retry = immediate_retry();
+        let owner = store
+            .put_metadata(PutMetadataRequest {
+                key: MetadataKey::checkpoint("example"),
+                value: vec![1],
+                expected_generation: MetadataExpectation::CreateOnly,
+            })
+            .await
+            .unwrap()
+            .generation;
+        let parent = NodeId::new(u64::MAX);
+        let mut pending = BatchCapture::load(&store, &retry, "example", u64::MAX, parent, [])
+            .await
+            .unwrap();
+        let key = MetadataKey::transition_batch("example", u64::MAX);
+        let bytes = encode(&batch("example"));
+        let existing = store
+            .put_metadata(PutMetadataRequest {
+                key: key.clone(),
+                value: bytes.clone(),
+                expected_generation: MetadataExpectation::CreateOnly,
+            })
+            .await
+            .unwrap();
+        store
+            .service()
+            .lock()
+            .await
+            .takeover_on_read
+            .store(true, Ordering::Relaxed);
+
+        let error = pending
+            .record(
+                &store,
+                &retry,
+                Some(owner),
+                0,
+                StateHash::new([1; 32]),
+                Some(parent),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ClientErrorKind::FailedPrecondition);
+        assert!(error.message().starts_with(REASON_CAS_OWNERSHIP_LOST));
+        let row = store
+            .get_metadata(GetMetadataRequest { key })
+            .await
+            .unwrap();
+        assert_eq!(row.generation, existing.generation);
+        assert_eq!(row.value, bytes);
     }
 }

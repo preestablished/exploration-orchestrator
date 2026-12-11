@@ -269,6 +269,19 @@ async fn identical_initial_format_marker_survives_retry() {
     .await
     .is_err());
     assert!(fired.load(Ordering::Relaxed));
+    assert_eq!(
+        world
+            .store
+            .service()
+            .lock()
+            .await
+            .get_metadata(GetMetadataRequest {
+                key: MetadataKey::checkpoint(EXPERIMENT_ID),
+            })
+            .unwrap_err()
+            .kind(),
+        orch_clients::ClientErrorKind::NotFound,
+    );
     let marker = GetMetadataRequest {
         key: MetadataKey::transition_format(EXPERIMENT_ID),
     };
@@ -382,6 +395,9 @@ async fn malformed_score_responses_fail_before_batch_writes() {
                 .await
                 .archive_seq(EXPERIMENT_ID)
         );
+        let persisted = load_graph(&*store, EXPERIMENT_ID, &cfg.config_hash, None).unwrap();
+        assert_eq!(persisted.nodes.len(), 1);
+        assert_eq!(persisted.nodes[0].node_id, NodeId::ROOT);
         assert!(projections(&sink).is_empty());
         assert!(
             !sink.0.lock().unwrap().events().iter().any(|event| matches!(
@@ -401,6 +417,7 @@ mod fault_store {
     #[derive(Clone, Copy)]
     pub enum Failure {
         BeforePut(usize),
+        ConflictingChildCreate { same_snapshot: bool },
         AfterPut { nth: usize, fail_confirmation: bool },
     }
 
@@ -408,7 +425,7 @@ mod fault_store {
         pub inner: InMemorySnapshotStore,
         pub target: MetadataKey,
         pub failure: Failure,
-        puts: usize,
+        pub puts: usize,
         pub faults: Mutex<usize>,
     }
 
@@ -441,12 +458,21 @@ mod fault_store {
     }
 
     impl SnapshotStoreClient for FaultStore {
-        forward!(
-            create_node,
-            &mut Self,
-            CreateNodeRequest,
-            CreateNodeResponse
-        );
+        fn create_node(&mut self, request: CreateNodeRequest) -> ClientResult<CreateNodeResponse> {
+            if let Failure::ConflictingChildCreate { same_snapshot } = self.failure {
+                if !request.node_id.is_root() {
+                    let mut conflicting = request.clone();
+                    let mut attrs = orch_driver::node_attrs::decode_node_attrs(&request.attrs)?;
+                    attrs.synth.state_hash = orch_core::types::StateHash::new([3; 32]);
+                    conflicting.attrs = orch_driver::node_attrs::encode_node_attrs(&attrs)?;
+                    if !same_snapshot {
+                        conflicting.snapshot_ref = orch_core::types::SnapshotRef::new([3; 32]);
+                    }
+                    self.inner.create_node(conflicting)?;
+                }
+            }
+            self.inner.create_node(request)
+        }
         forward!(
             update_nodes,
             &mut Self,
@@ -504,17 +530,31 @@ mod fault_store {
 async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_events() {
     use fault_store::{Failure, FaultStore};
     let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
-    for (failure, expected_faults, success, stored, events) in [
-        (Failure::BeforePut(1), 1, false, false, 0),
-        (Failure::BeforePut(2), 1, false, true, 1),
+    for (failure, retry_max, expected_faults, expected_puts, success, sealed, events) in [
+        (Failure::BeforePut(1), 0, 1, 1, false, None, 0),
+        (Failure::BeforePut(2), 0, 1, 2, false, Some(false), 1),
+        (
+            Failure::AfterPut {
+                nth: 1,
+                fail_confirmation: false,
+            },
+            0,
+            1,
+            2,
+            true,
+            Some(true),
+            1,
+        ),
         (
             Failure::AfterPut {
                 nth: 1,
                 fail_confirmation: false,
             },
             1,
+            1,
+            2,
             true,
-            true,
+            Some(true),
             1,
         ),
         (
@@ -522,9 +562,11 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
                 nth: 1,
                 fail_confirmation: true,
             },
+            0,
             2,
+            1,
             false,
-            true,
+            Some(false),
             0,
         ),
         (
@@ -532,9 +574,11 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
                 nth: 2,
                 fail_confirmation: true,
             },
+            0,
+            2,
             2,
             false,
-            true,
+            Some(true),
             1,
         ),
     ] {
@@ -542,7 +586,7 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         let store = SyncAdapter::new(FaultStore::new(key.clone(), failure));
         let sink = SharedSink::default();
         let mut cfg = fixture_config(1, 1);
-        cfg.config.scheduling.retry_max = 0;
+        cfg.config.scheduling.retry_max = retry_max;
         cfg.config_hash = config_hash(&cfg.config);
         let scorer = SyncAdapter::new(ScriptedScorer {
             inner: world.scorer.service().lock().await.clone(),
@@ -570,6 +614,7 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         let store = store.service();
         let store = store.lock().await;
         assert_eq!(*store.faults.lock().unwrap(), expected_faults);
+        assert_eq!(store.puts, expected_puts);
         assert_eq!(outcome.expansions, u64::from(success));
         if success {
             assert_eq!(outcome.state, ExperimentState::BudgetExhausted);
@@ -590,13 +635,27 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
             orch_checkpoint::decode_checkpoint(&checkpoint.value, EXPERIMENT_ID, &cfg.config_hash)
                 .unwrap();
         assert_eq!(actual.status, outcome.state);
-        assert_eq!(
-            store
-                .inner
-                .get_metadata(GetMetadataRequest { key: key.clone() })
-                .is_ok(),
-            stored
-        );
+        let captured = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, Some(1)).unwrap();
+        match sealed {
+            None => assert_eq!(captured.coverage.missing_batches, [0]),
+            Some(false) => assert_eq!(captured.coverage.unsealed_batches, [0]),
+            Some(true) => assert_eq!(captured.coverage.sealed_batch_count, 1),
+        }
+        if sealed.is_some() {
+            assert_eq!(
+                captured.observations,
+                [GraphObservation {
+                    batch_seq: 0,
+                    job_idx: 0,
+                    parent: NodeId::ROOT,
+                    matched: Some(NodeId::ROOT),
+                    state_hash: StateHash::new([1; 32]),
+                    saw_unresolved: false,
+                }]
+            );
+        } else {
+            assert!(captured.observations.is_empty());
+        }
         assert_eq!(projections(&sink).len(), events);
     }
 }
@@ -685,17 +744,17 @@ async fn crashed_batch_reprojects_using_new_envelope_attribution() {
 
 #[tokio::test(start_paused = true)]
 async fn shared_run_id_does_not_alias_experiments() {
-    for experiment in [EXPERIMENT_ID, "synthetic-other"] {
-        let world = FakeWorld::new(GridWorld::three_room());
+    let world = FakeWorld::new(GridWorld::three_room());
+    for (experiment, hash) in [(EXPERIMENT_ID, 1), ("synthetic-other", 2)] {
         let mut cfg = fixture_config(1, 1);
         cfg.experiment_id = experiment.into();
         let sink = SharedSink::default();
         run_fixture(
             &world,
-            cfg,
+            cfg.clone(),
             &[
-                ("0", Verdict::keep(1, 0.0)),
-                ("b0-j0", Verdict::duplicate(1)),
+                ("0", Verdict::keep(hash, 0.0)),
+                ("b0-j0", Verdict::duplicate(hash)),
             ],
             None,
             sink.clone(),
@@ -706,7 +765,23 @@ async fn shared_run_id_does_not_alias_experiments() {
         let events = projections(&sink);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].run_id, EXPERIMENT_ID);
-        assert_projection(&events[0], experiment, 0, 0, 0, Some(0), 1);
+        assert_projection(&events[0], experiment, 0, 0, 0, Some(0), hash);
+    }
+    for (experiment, hash) in [(EXPERIMENT_ID, 1), ("synthetic-other", 2)] {
+        let mut cfg = fixture_config(1, 1);
+        cfg.experiment_id = experiment.into();
+        let input = graph(&world, &cfg, None).await;
+        assert_eq!(
+            input.observations,
+            [GraphObservation {
+                batch_seq: 0,
+                job_idx: 0,
+                parent: NodeId::ROOT,
+                matched: Some(NodeId::ROOT),
+                state_hash: StateHash::new([hash; 32]),
+                saw_unresolved: false,
+            }]
+        );
     }
 }
 
@@ -1027,4 +1102,126 @@ async fn replay_resolves_an_unmatched_sibling_only_when_a_match_exists() {
             distinct_traversal_arcs: 1,
         }
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_duplicate_capture_checkpoints_only_the_durable_child_prefix() {
+    use fault_store::{Failure, FaultStore};
+
+    for (verdicts, child_persisted) in [
+        ([Verdict::duplicate(1), Verdict::keep(2, 10.0)], false),
+        ([Verdict::keep(2, 10.0), Verdict::duplicate(1)], true),
+    ] {
+        let world = FakeWorld::new(GridWorld::three_room());
+        let store = SyncAdapter::new(FaultStore::new(
+            MetadataKey::transition_batch(EXPERIMENT_ID, 0),
+            Failure::BeforePut(1),
+        ));
+        let mut cfg = fixture_config(2, 1);
+        cfg.config.scheduling.retry_max = 0;
+        cfg.config_hash = config_hash(&cfg.config);
+        let scorer = SyncAdapter::new(ScriptedScorer {
+            inner: world.scorer.service().lock().await.clone(),
+            script: [
+                ("0", Verdict::keep(1, 0.0)),
+                ("b0-j0", verdicts[0]),
+                ("b0-j1", verdicts[1]),
+            ]
+            .into(),
+            malformed: None,
+            reject_rebin: false,
+        });
+        let (runner, _, _) = ExperimentRunner::start(
+            cfg.clone(),
+            sources(),
+            world.hypervisor.clone(),
+            scorer.clone(),
+            store.clone(),
+            world.synth.clone(),
+            SharedSink::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let outcome = runner.run().await.unwrap();
+        assert_eq!(outcome.state, ExperimentState::Failed);
+        let store = store.service();
+        let store = store.lock().await;
+        let row = store
+            .inner
+            .get_metadata(GetMetadataRequest {
+                key: MetadataKey::checkpoint(EXPERIMENT_ID),
+            })
+            .unwrap();
+        let checkpoint =
+            orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash)
+                .unwrap();
+        let input = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, None).unwrap();
+        assert_eq!(input.nodes.len(), 1 + usize::from(child_persisted));
+        assert_eq!(checkpoint.seen.len(), input.nodes.len());
+        assert!(checkpoint
+            .seen
+            .iter()
+            .all(|(_, id)| input.nodes.iter().any(|node| node.node_id == *id)));
+        assert!(checkpoint
+            .frontier
+            .iter()
+            .all(|entry| input.nodes.iter().any(|node| node.node_id == entry.node)));
+        let scorer = scorer.service();
+        let scorer = scorer.lock().await;
+        let (_, _, archived, _, _) = scorer.inner.archive_parts(EXPERIMENT_ID).unwrap();
+        assert_eq!(archived.contains(&StateHash::new([2; 32])), child_persisted);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conflicting_child_row_never_becomes_a_duplicate_endpoint() {
+    use fault_store::{Failure, FaultStore};
+
+    for same_snapshot in [false, true] {
+        let world = FakeWorld::new(GridWorld::three_room());
+        let store = SyncAdapter::new(FaultStore::new(
+            MetadataKey::transition_batch(EXPERIMENT_ID, 0),
+            Failure::ConflictingChildCreate { same_snapshot },
+        ));
+        let cfg = fixture_config(2, 1);
+        let sink = SharedSink::default();
+        let scorer = SyncAdapter::new(ScriptedScorer {
+            inner: world.scorer.service().lock().await.clone(),
+            script: [
+                ("0", Verdict::keep(1, 0.0)),
+                ("b0-j0", Verdict::keep(2, 10.0)),
+                ("b0-j1", Verdict::duplicate(2)),
+            ]
+            .into(),
+            malformed: None,
+            reject_rebin: false,
+        });
+        let (runner, _, _) = ExperimentRunner::start(
+            cfg.clone(),
+            sources(),
+            world.hypervisor.clone(),
+            scorer,
+            store.clone(),
+            world.synth.clone(),
+            sink.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let outcome = runner.run().await.unwrap();
+        assert_eq!(outcome.state, ExperimentState::Failed);
+        assert!(outcome
+            .failure_reason
+            .unwrap()
+            .contains("stored identity differs for child 1"));
+        assert!(projections(&sink).is_empty());
+        let store = store.service();
+        let store = store.lock().await;
+        let input = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, Some(1)).unwrap();
+        assert_eq!(input.nodes[1].state_hash, StateHash::new([3; 32]));
+        assert_eq!(input.coverage.checkpoint_end_exclusive, 0);
+        assert_eq!(input.coverage.missing_batches, [0]);
+        assert!(input.observations.is_empty());
+    }
 }

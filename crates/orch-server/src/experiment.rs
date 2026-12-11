@@ -23,14 +23,14 @@ use orch_clients::{
         ReplayCommitsRequest, RestoreArchiveRequest, ScoreBatchRequest, ScoreResult, StateInput,
     },
     snapshot_store::{
-        CreateNodeRequest, DeleteMetadataRequest, GetMetadataRequest, MetadataExpectation,
-        MetadataGeneration, MetadataKey, NodeMeta, NodeUpdate, OrderBy, PutMetadataRequest,
-        QueryNodesRequest, UpdateNodesRequest,
+        CreateNodeRequest, DeleteMetadataRequest, GetMetadataRequest, GetNodeRequest,
+        MetadataExpectation, MetadataGeneration, MetadataKey, NodeMeta, NodeUpdate, OrderBy,
+        PutMetadataRequest, QueryNodesRequest, UpdateNodesRequest,
     },
     ClientError, ClientErrorKind, ClientResult,
 };
 use orch_core::{
-    commit::{commit_batch, CommitRules, CommitState, ScoredChild},
+    commit::{BatchCommit, CommitError, CommitRules, CommitState, ScoredChild},
     frontier::Frontier,
     mirror::{CellMirror, SeenMap},
     plateau::{EscalationLadder, EscalationLevel, PlateauKnobs, StallDetector},
@@ -330,6 +330,7 @@ where
     goal_nodes: Vec<NodeId>,
     best_node: Option<NodeId>,
     discarded_dup: u64,
+    final_checkpoint_safe: bool,
     discarded_regression: u64,
     guest_instructions_used: u64,
     scorer_archive_seq: u64,
@@ -529,6 +530,7 @@ where
             goal_nodes: Vec::new(),
             best_node: None,
             discarded_dup: 0,
+            final_checkpoint_safe: true,
             discarded_regression: 0,
             guest_instructions_used: 0,
             scorer_archive_seq: 0,
@@ -1087,7 +1089,7 @@ where
             .failure_reason
             .as_deref()
             .is_some_and(|reason| reason.starts_with(REASON_CAS_OWNERSHIP_LOST));
-        if !ownership_lost {
+        if !ownership_lost && self.final_checkpoint_safe {
             if let Err(error) = self.checkpoint().await {
                 if self.failure_reason.is_none() {
                     self.status = ExperimentState::Failed;
@@ -1562,20 +1564,16 @@ where
             &self.cfg.experiment_id,
             done.seq,
             done.parent,
+            scorable
+                .iter()
+                .zip(&results)
+                .map(|(job, result)| (job.job_idx, result.state_hash)),
         )
         .await?;
-        for (job, result) in scorable.iter().zip(&results) {
-            transition.verify(job.job_idx, result.state_hash)?;
-        }
 
         let rules = CommitRules::from_config(&self.cfg.config);
-        let outcome = commit_batch(&mut self.commit_state, done.parent, &children, &rules)
-            .map_err(|error| {
-                ClientError::new(
-                    ClientErrorKind::Internal,
-                    format!("commit failed: {error:?}"),
-                )
-            })?;
+        let mut batch =
+            BatchCommit::new(&self.commit_state, done.parent, &rules).map_err(commit_error)?;
 
         // Store writes + events per the commit rules.
         let ts = self.expansions;
@@ -1583,12 +1581,14 @@ where
         let mut committed_count = 0u64;
         let mut discarded_count = 0u64;
         let mut best_committed: Option<(NodeId, f64)> = None;
-        for (index, (job, child_commit)) in scorable.iter().zip(&outcome.child_commits).enumerate()
-        {
+        for (index, (job, child)) in scorable.iter().zip(children).enumerate() {
             if index > 0 && index == scorable.len() / 2 {
                 self.crash_check(CrashPoint::MidBatchCommit)?;
             }
             let result = &results[index];
+            let child_commit = batch
+                .apply_child(&mut self.commit_state, child)
+                .map_err(commit_error)?;
             match child_commit.node_id {
                 Some(node_id) => {
                     let (payload, status) = {
@@ -1683,23 +1683,17 @@ where
                     if child_commit.disposition
                         == CommitDisposition::Discard(DiscardReason::Duplicate)
                     {
-                        for matched in transition
-                            .record(
-                                &self.store,
-                                &self.retry,
-                                self.ckpt_generation,
+                        if let Err(error) = self
+                            .record_duplicate(
+                                &mut transition,
+                                &done,
                                 job.job_idx,
                                 result.state_hash,
                                 child_commit.duplicate_route,
                             )
-                            .await?
+                            .await
                         {
-                            self.emit_duplicate_transition(
-                                &done,
-                                job.job_idx,
-                                result.state_hash,
-                                matched,
-                            );
+                            return Err(self.finish_failed_capture(error, committed_states).await);
                         }
                     }
                     if let Some(existing) = child_commit.duplicate_route {
@@ -1725,6 +1719,7 @@ where
         }
 
         // Parent bookkeeping (rules 4/5).
+        let outcome = batch.finish(&mut self.commit_state).map_err(commit_error)?;
         let parent_status = self
             .commit_state
             .tree
@@ -1899,11 +1894,12 @@ where
             &self.cfg.experiment_id,
             done.seq,
             done.parent,
+            scorable
+                .iter()
+                .zip(&results)
+                .map(|(job, result)| (job.job_idx, result.state_hash)),
         )
         .await?;
-        for (job, result) in scorable.iter().zip(&results) {
-            transition.verify(job.job_idx, result.state_hash)?;
-        }
 
         for (&index, observation) in transition.observations() {
             if observation.saw_unresolved {
@@ -2024,21 +2020,14 @@ where
             if duplicate {
                 discarded_count += 1;
                 self.discarded_dup += 1;
-                self.commit_state.cell_mirror.bump(cell);
                 let route = self.commit_state.seen.get(hash);
-                for matched in transition
-                    .record(
-                        &self.store,
-                        &self.retry,
-                        self.ckpt_generation,
-                        job.job_idx,
-                        hash,
-                        route,
-                    )
-                    .await?
+                if let Err(error) = self
+                    .record_duplicate(&mut transition, &done, job.job_idx, hash, route)
+                    .await
                 {
-                    self.emit_duplicate_transition(&done, job.job_idx, hash, matched);
+                    return Err(self.finish_failed_capture(error, committed_states).await);
                 }
+                self.commit_state.cell_mirror.bump(cell);
                 if let Some(existing) = route {
                     if existing != parent {
                         self.commit_state.tree.increment_visits(existing).ok();
@@ -2362,12 +2351,49 @@ where
             attrs: encode_node_attrs(&attrs)?,
             input_log_container: None,
         };
-        // CreateNode is idempotent on (experiment_id, node_id): blind retry.
-        match retry_rpc(&self.retry, || store.create_node(request.clone())).await {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == ClientErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(error),
+        // A concurrent create can return a row whose immutable identity is different.
+        let row = match retry_rpc(&self.retry, || store.create_node(request.clone())).await {
+            Ok(response) => Ok(response.node),
+            Err(error) if error.kind() == ClientErrorKind::AlreadyExists => {
+                self.ensure_checkpoint_owner("child-create-conflict")
+                    .await?;
+                retry_rpc(&self.retry, || {
+                    store.get_node(GetNodeRequest {
+                        experiment_id: request.experiment_id.clone(),
+                        node_id,
+                    })
+                })
+                .await
+                .map(|response| response.node)
+            }
+            Err(error) => return Err(error),
+        };
+        let verified = row.and_then(|row| {
+            let same_attrs = if row.attrs == request.attrs {
+                true
+            } else {
+                let actual = decode_node_attrs(&row.attrs)?;
+                actual.synth.state_hash == result.state_hash
+                    && actual.synth.created_by_burst.as_ref() == Some(&job.burst)
+            };
+            if row.experiment_id != request.experiment_id
+                || row.node_id != node_id
+                || row.parent_node_id != Some(parent)
+                || row.snapshot_ref != request.snapshot_ref
+                || row.input_log_id != request.input_log_id
+                || !same_attrs
+            {
+                return Err(ClientError::new(
+                    ClientErrorKind::DataLoss,
+                    format!("stored identity differs for child {}", node_id.get()),
+                ));
+            }
+            Ok(())
+        });
+        if verified.is_err() {
+            self.final_checkpoint_safe = false;
         }
+        verified
     }
 
     async fn update_node(&mut self, update: NodeUpdate) -> ClientResult<()> {
@@ -2379,6 +2405,51 @@ where
         retry_rpc(&self.retry, || store.update_nodes(request.clone()))
             .await
             .map(|_| ())
+    }
+
+    async fn record_duplicate(
+        &mut self,
+        transition: &mut BatchCapture,
+        done: &BatchResult,
+        index: u32,
+        hash: orch_core::types::StateHash,
+        route: Option<NodeId>,
+    ) -> ClientResult<()> {
+        for matched in transition
+            .record(
+                &self.store,
+                &self.retry,
+                self.ckpt_generation,
+                index,
+                hash,
+                route,
+            )
+            .await?
+        {
+            self.emit_duplicate_transition(done, index, hash, matched);
+        }
+        Ok(())
+    }
+
+    async fn finish_failed_capture(
+        &mut self,
+        error: ClientError,
+        committed: Vec<CommittedState>,
+    ) -> ClientError {
+        if !error.message().starts_with(REASON_CAS_OWNERSHIP_LOST) {
+            // Finish scorer bookkeeping for the durable prefix before checkpointing it.
+            if let Err(repair) = self.replay_commits(committed).await {
+                self.final_checkpoint_safe = false;
+                return ClientError::new(
+                    error.kind(),
+                    format!(
+                        "{}; scorer replay of durable prefix failed: {repair}",
+                        error.message(),
+                    ),
+                );
+            }
+        }
+        error
     }
 
     fn emit_duplicate_transition(
@@ -2659,6 +2730,13 @@ where
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────
+
+fn commit_error(error: CommitError) -> ClientError {
+    ClientError::new(
+        ClientErrorKind::Internal,
+        format!("commit failed: {error:?}"),
+    )
+}
 
 fn cap_from(value: u64) -> Option<GuestInstructions> {
     (value > 0).then(|| GuestInstructions::new(value))

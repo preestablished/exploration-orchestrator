@@ -207,48 +207,81 @@ impl From<FrontierError> for CommitError {
     }
 }
 
+/// Applies one expansion in job order so callers can persist each child
+/// before applying the following child's bookkeeping.
+pub struct BatchCommit<'a> {
+    parent: NodeId,
+    parent_score: f64,
+    rules: &'a CommitRules,
+    child_commits: Vec<ChildCommit>,
+    goal_node: Option<NodeId>,
+}
+
+impl<'a> BatchCommit<'a> {
+    pub fn new(
+        state: &CommitState,
+        parent: NodeId,
+        rules: &'a CommitRules,
+    ) -> Result<Self, CommitError> {
+        validate_rules(rules)?;
+        let parent_score = state
+            .tree
+            .get(parent)
+            .ok_or(CommitError::ParentNotFound(parent))?
+            .score
+            .get();
+        Ok(Self {
+            parent,
+            parent_score,
+            rules,
+            child_commits: Vec::new(),
+            goal_node: None,
+        })
+    }
+
+    pub fn apply_child(
+        &mut self,
+        state: &mut CommitState,
+        child: ScoredChild,
+    ) -> Result<&ChildCommit, CommitError> {
+        let commit = commit_child(state, self.parent, self.parent_score, child, self.rules)?;
+        if child.goal && commit.disposition == CommitDisposition::Keep && self.goal_node.is_none() {
+            self.goal_node = commit.node_id;
+        }
+        self.child_commits.push(commit);
+        Ok(self.child_commits.last().expect("new child commit"))
+    }
+
+    pub fn finish(self, state: &mut CommitState) -> Result<BatchCommitOutcome, CommitError> {
+        let parent_visits = state.tree.increment_visits(self.parent)?;
+        let all_duplicate = !self.child_commits.is_empty()
+            && self.child_commits.iter().all(|commit| {
+                commit.disposition == CommitDisposition::Discard(DiscardReason::Duplicate)
+            });
+        let parent_evicted =
+            update_parent_exhaustion(state, self.parent, parent_visits, all_duplicate, self.rules)?;
+        Ok(BatchCommitOutcome {
+            parent: self.parent,
+            parent_visits,
+            child_commits: self.child_commits,
+            parent_evicted,
+            goal_node: self.goal_node,
+        })
+    }
+}
+
 pub fn commit_batch(
     state: &mut CommitState,
     parent: NodeId,
     children: &[ScoredChild],
     rules: &CommitRules,
 ) -> Result<BatchCommitOutcome, CommitError> {
-    validate_rules(rules)?;
-    let parent_score = state
-        .tree
-        .get(parent)
-        .ok_or(CommitError::ParentNotFound(parent))?
-        .score;
-    let mut child_commits = Vec::with_capacity(children.len());
-    let mut goal_node = None;
-
-    for child in children {
-        let commit = commit_child(state, parent, parent_score.get(), *child, rules)?;
-        if child.goal
-            && commit.disposition == CommitDisposition::Keep
-            && commit.node_id.is_some()
-            && goal_node.is_none()
-        {
-            goal_node = commit.node_id;
-        }
-        child_commits.push(commit);
+    let mut batch = BatchCommit::new(state, parent, rules)?;
+    batch.child_commits.reserve(children.len());
+    for &child in children {
+        batch.apply_child(state, child)?;
     }
-
-    let parent_visits = state.tree.increment_visits(parent)?;
-    let all_duplicate = !child_commits.is_empty()
-        && child_commits.iter().all(|commit| {
-            commit.disposition == CommitDisposition::Discard(DiscardReason::Duplicate)
-        });
-    let parent_evicted =
-        update_parent_exhaustion(state, parent, parent_visits, all_duplicate, rules)?;
-
-    Ok(BatchCommitOutcome {
-        parent,
-        parent_visits,
-        child_commits,
-        parent_evicted,
-        goal_node,
-    })
+    batch.finish(state)
 }
 
 fn commit_child(
