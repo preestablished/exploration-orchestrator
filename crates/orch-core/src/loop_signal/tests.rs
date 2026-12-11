@@ -36,7 +36,9 @@ fn loop_signal_member_observations_and_closure() {
     apply(&mut signal, 3, 3, &[retain(4)]);
     apply(&mut signal, 4, 1, &[LoopSlot::Resolved(hash(2)); 6]);
     assert_eq!(
-        apply(&mut signal, 5, 2, &[LoopSlot::Resolved(hash(1)); 6]).threshold_crossing,
+        apply(&mut signal, 5, 2, &[LoopSlot::Resolved(hash(1)); 6])
+            .threshold_crossing
+            .map(|crossing| crossing.batches),
         Some(3)
     );
     assert_eq!(signal.confirmed.members, [hash(1), hash(2)]);
@@ -78,25 +80,41 @@ fn loop_signal_expanding_cycle_restarts_streak() {
 #[test]
 fn loop_signal_slot_and_batch_thresholds() {
     let mut signal = LoopSignal::new(hash(0));
+    let restore = |signal: &LoopSignal| {
+        let snapshot = signal.snapshot();
+        assert_eq!(
+            LoopSignal::restore(snapshot.clone()).unwrap().snapshot(),
+            snapshot
+        );
+    };
     for seq in 0..16 {
         assert_eq!(
-            apply(&mut signal, seq, 0, &[retain(0)]).threshold_crossing,
+            apply(&mut signal, seq, 0, &[retain(0)])
+                .threshold_crossing
+                .map(|crossing| crossing.batches),
             (seq == 15).then_some(16)
         );
+        restore(&signal);
     }
     for seq in 16..21 {
         assert_eq!(
-            apply(&mut signal, seq, 0, &[retain(0)]).threshold_crossing,
+            apply(&mut signal, seq, 0, &[retain(0)])
+                .threshold_crossing
+                .map(|crossing| crossing.batches),
             None
         );
+        restore(&signal);
     }
     assert_eq!(signal.penalty(), 1.0);
     apply(&mut signal, 21, 0, &[]);
     for seq in 22..25 {
         assert_eq!(
-            apply(&mut signal, seq, 0, &[retain(0); 16]).threshold_crossing,
+            apply(&mut signal, seq, 0, &[retain(0); 16])
+                .threshold_crossing
+                .map(|crossing| crossing.batches),
             (seq == 24).then_some(3)
         );
+        restore(&signal);
     }
 }
 
@@ -260,17 +278,19 @@ fn loop_signal_resume_coverage_distinguishes_reordering_and_missing_wal() {
     let mut signal = LoopSignal::new(hash(0));
     apply(&mut signal, 0, 0, &[retain(0); 6]);
     apply(&mut signal, 2, 0, &[retain(0); 6]);
-    let restored = LoopSignal::restore(signal.snapshot()).unwrap();
+    let mut restored = LoopSignal::restore(signal.snapshot()).unwrap();
     assert!(!restored.covers_resume(3, 3, []));
     assert!(!restored.covers_resume(1, 4, [3]));
     assert!(!restored.covers_resume(1, 1, []));
     assert!(restored.covers_resume(1, 4, [1, 2, 3]));
     assert_eq!(
-        apply(&mut signal, 1, 0, &[retain(0); 6]).threshold_crossing,
+        apply(&mut restored, 1, 0, &[retain(0); 6])
+            .threshold_crossing
+            .map(|crossing| crossing.batches),
         Some(3)
     );
-    assert!(signal.covers_resume(3, 3, []));
-    assert!(signal.covers_resume(2, 3, [2]));
+    assert!(restored.covers_resume(3, 3, []));
+    assert!(restored.covers_resume(2, 3, [2]));
 }
 
 #[test]

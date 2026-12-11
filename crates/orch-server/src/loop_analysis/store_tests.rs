@@ -223,6 +223,58 @@ async fn validates_empty_seal_parent_batch_scope_and_matched_hash() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn offline_graph_uses_a_match_resolved_after_first_seal() {
+    use crate::transition_log::{SealedLoopBatch, SealedSlot};
+    let (world, hash) = fixture().await;
+    let service = world.store.service();
+    let mut store = service.lock().await;
+    let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
+    let root = store
+        .get_node(GetNodeRequest {
+            experiment_id: EXPERIMENT_ID.into(),
+            node_id: NodeId::ROOT,
+        })
+        .unwrap()
+        .node;
+    let state_hash = orch_driver::node_attrs::decode_node_attrs(&root.attrs)
+        .unwrap()
+        .synth
+        .state_hash;
+    let row = TransitionBatchV2 {
+        version: TRANSITION_FORMAT_VERSION,
+        experiment_id: EXPERIMENT_ID.into(),
+        batch_seq: 0,
+        parent: NodeId::ROOT,
+        observations: BTreeMap::from([(
+            0,
+            DuplicateObservation {
+                state_hash,
+                matched: Some(NodeId::ROOT),
+                saw_unresolved: true,
+            },
+        )]),
+        decisions: None,
+        summary: Some(SealedLoopBatch {
+            slots: vec![SealedSlot::Unresolved],
+            observed_node: NodeId::ROOT,
+            score_bits: root.progress_score.get().to_bits(),
+            raw_goal: false,
+        }),
+    };
+    put(&mut store, key, postcard::to_allocvec(&row).unwrap());
+    let graph = load_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap();
+    assert!(graph.observations.iter().any(|occurrence| {
+        occurrence.batch_seq == 0
+            && occurrence.matched == Some(NodeId::ROOT)
+            && occurrence.saw_unresolved
+    }));
+    assert!(crate::loop_analysis::analyze(&graph)
+        .cyclic_sccs
+        .iter()
+        .any(|component| component.members.contains(&state_hash)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn scans_after_missing_keys_and_ignores_removed_wal() {
     let (world, hash) = fixture().await;
     let store = world.store.service();

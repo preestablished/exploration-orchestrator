@@ -3,6 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::plateau::{EscalationLadder, StallObservation};
 use crate::types::StateHash;
 
 pub const VERTEX_CAP: usize = 32_768;
@@ -12,6 +13,7 @@ pub const PROBE_VERTEX_CAP: usize = 1_024;
 pub const PROBE_ARC_CAP: usize = 8_192;
 pub const MIN_BATCHES: u8 = 3;
 pub const MIN_SLOTS: u8 = 16;
+const INITIAL_PENALTY_COUNT: u8 = 3;
 pub const MAX_PENALTY_COUNT: u8 = 6;
 pub const PENALTY_STEP: f64 = 0.25;
 pub const MAX_PENALTY: f64 = PENALTY_STEP * (MAX_PENALTY_COUNT - 2) as f64;
@@ -65,8 +67,15 @@ pub struct LoopVeto {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LoopOutcome {
     pub applied: bool,
-    pub threshold_crossing: Option<u8>,
+    pub threshold_crossing: Option<LoopThreshold>,
     pub unavailable: Option<Unavailable>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopThreshold {
+    pub batches: u8,
+    pub states: usize,
+    selectable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,10 +90,22 @@ impl fmt::Display for LoopError {
 impl std::error::Error for LoopError {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Component {
-    pub members: Vec<StateHash>,
+pub struct ConfirmedComponent<Members = Vec<StateHash>> {
+    pub members: Members,
+    pub penalty_count: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnStreak<Members = Vec<StateHash>> {
+    pub members: Members,
     pub batches: u8,
     pub slots: u8,
+}
+
+impl<Members> ReturnStreak<Members> {
+    fn meets_threshold(&self) -> bool {
+        self.batches >= MIN_BATCHES && self.slots == MIN_SLOTS
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,8 +115,8 @@ pub struct LoopSnapshot {
     pub prefix: u64,
     pub sparse: Vec<u64>,
     pub unavailable: Option<Unavailable>,
-    pub confirmed: (Vec<u32>, u8),
-    pub provisional: (Vec<u32>, u8, u8),
+    pub confirmed: ConfirmedComponent<Vec<u32>>,
+    pub provisional: ReturnStreak<Vec<u32>>,
     pub epoch_spent: bool,
 }
 
@@ -108,9 +129,9 @@ pub struct LoopSignal {
     prefix: u64,
     sparse: BTreeSet<u64>,
     unavailable: Option<Unavailable>,
-    confirmed: Component,
-    provisional: Component,
-    pub epoch_spent: bool,
+    confirmed: ConfirmedComponent,
+    provisional: ReturnStreak,
+    epoch_spent: bool,
 }
 
 impl LoopSignal {
@@ -121,12 +142,27 @@ impl LoopSignal {
         }
     }
 
-    pub fn confirmed(&self) -> &Component {
+    pub fn confirmed(&self) -> &ConfirmedComponent {
         &self.confirmed
     }
 
     pub fn penalty(&self) -> f64 {
-        PENALTY_STEP * f64::from(self.confirmed.batches.saturating_sub(2))
+        PENALTY_STEP * f64::from(self.confirmed.penalty_count.saturating_sub(2))
+    }
+
+    pub fn epoch_spent(&self) -> bool {
+        self.epoch_spent
+    }
+
+    pub fn apply_ladder_observation(
+        &mut self,
+        ladder: &mut EscalationLadder,
+        observation: StallObservation,
+        threshold: Option<LoopThreshold>,
+    ) {
+        let eligible = !self.epoch_spent && threshold.is_some_and(|crossing| crossing.selectable);
+        let (_, spent) = ladder.apply_observation_with_loop(observation, eligible);
+        self.epoch_spent |= spent;
     }
 
     pub fn prefix(&self) -> u64 {
@@ -180,8 +216,8 @@ impl LoopSignal {
     }
 
     fn clear_components(&mut self) {
-        self.confirmed = Component::default();
-        self.provisional = Component::default();
+        self.confirmed = ConfirmedComponent::default();
+        self.provisional = ReturnStreak::default();
     }
 
     pub fn apply(
@@ -219,11 +255,12 @@ impl LoopSignal {
         let eligible = self.eligible(&batch);
         if self.confirmed.members.binary_search(&batch.parent).is_ok() {
             if eligible.as_ref() == Some(&self.confirmed.members) {
-                self.confirmed.batches = (self.confirmed.batches + 1).min(MAX_PENALTY_COUNT);
+                self.confirmed.penalty_count =
+                    (self.confirmed.penalty_count + 1).min(MAX_PENALTY_COUNT);
                 self.release_unselectable(&has_selectable_member);
                 return Ok(outcome);
             }
-            self.confirmed = Component::default();
+            self.confirmed = ConfirmedComponent::default();
         }
         let provisional_member = self
             .provisional
@@ -237,30 +274,26 @@ impl LoopSignal {
             return Ok(outcome);
         }
         if !provisional_member || eligible.as_ref() != Some(&self.provisional.members) {
-            self.provisional = Component::default();
+            self.provisional = ReturnStreak::default();
         }
         if let Some(members) = eligible {
             if self.provisional.members.is_empty() {
                 self.provisional.members = members;
             }
-            if self
-                .provisional
-                .members
-                .binary_search(&batch.parent)
-                .is_ok()
-            {
-                self.provisional.batches = (self.provisional.batches + 1).min(MIN_SLOTS);
-                let slots = batch.slots.len().min(usize::from(MIN_SLOTS)) as u8;
-                self.provisional.slots = (self.provisional.slots + slots).min(MIN_SLOTS);
-                if self.provisional.batches >= MIN_BATCHES && self.provisional.slots == MIN_SLOTS {
-                    let streak = std::mem::take(&mut self.provisional);
-                    outcome.threshold_crossing = Some(streak.batches);
-                    self.confirmed = Component {
-                        members: streak.members,
-                        batches: MIN_BATCHES,
-                        slots: 0,
-                    };
-                }
+            self.provisional.batches = (self.provisional.batches + 1).min(MIN_SLOTS);
+            let slots = batch.slots.len().min(usize::from(MIN_SLOTS)) as u8;
+            self.provisional.slots = (self.provisional.slots + slots).min(MIN_SLOTS);
+            if self.provisional.meets_threshold() {
+                let streak = std::mem::take(&mut self.provisional);
+                outcome.threshold_crossing = Some(LoopThreshold {
+                    batches: streak.batches,
+                    states: streak.members.len(),
+                    selectable: has_selectable_member(&streak.members),
+                });
+                self.confirmed = ConfirmedComponent {
+                    members: streak.members,
+                    penalty_count: INITIAL_PENALTY_COUNT,
+                };
             }
         }
         self.release_unselectable(has_selectable_member);
@@ -270,7 +303,7 @@ impl LoopSignal {
     fn release_unselectable(&mut self, has_selectable_member: impl Fn(&[StateHash]) -> bool) {
         if !self.provisional.members.is_empty() && !has_selectable_member(&self.provisional.members)
         {
-            self.provisional = Component::default();
+            self.provisional = ReturnStreak::default();
         }
     }
 
@@ -351,8 +384,9 @@ impl LoopSignal {
     pub fn snapshot(&self) -> LoopSnapshot {
         let vertices: Vec<_> = self.graph.keys().copied().collect();
         let index = |hash: &StateHash| vertices.binary_search(hash).expect("admitted hash") as u32;
-        let members = |component: &Component| component.members.iter().map(index).collect();
-        let (confirmed, provisional) = (members(&self.confirmed), members(&self.provisional));
+        let indices = |members: &[StateHash]| members.iter().map(index).collect();
+        let confirmed = indices(&self.confirmed.members);
+        let provisional = indices(&self.provisional.members);
         LoopSnapshot {
             arcs: self
                 .graph
@@ -363,12 +397,15 @@ impl LoopSignal {
             prefix: self.prefix,
             sparse: self.sparse.iter().copied().collect(),
             unavailable: self.unavailable,
-            confirmed: (confirmed, self.confirmed.batches),
-            provisional: (
-                provisional,
-                self.provisional.batches,
-                self.provisional.slots,
-            ),
+            confirmed: ConfirmedComponent {
+                members: confirmed,
+                penalty_count: self.confirmed.penalty_count,
+            },
+            provisional: ReturnStreak {
+                members: provisional,
+                batches: self.provisional.batches,
+                slots: self.provisional.slots,
+            },
             epoch_spent: self.epoch_spent,
         }
     }
@@ -412,10 +449,7 @@ impl LoopSignal {
                 .expect("indexed vertex")
                 .insert(hash(to)?);
         }
-        let restore_component = |indices: Vec<u32>,
-                                 batches,
-                                 slots|
-         -> Result<Component, LoopError> {
+        let restore_members = |indices: Vec<u32>| {
             let members = indices
                 .into_iter()
                 .map(hash)
@@ -424,26 +458,33 @@ impl LoopSignal {
                 if terminal_cycle(first, |h| graph[h].iter().copied()).as_ref() != Some(&members) {
                     return Err(LoopError("invalid loop component"));
                 }
-            } else if batches != 0 || slots != 0 {
-                return Err(LoopError("invalid empty component counters"));
             }
-            Ok(Component {
-                members,
-                batches,
-                slots,
-            })
+            Ok(members)
         };
-        let confirmed = restore_component(confirmed.0, confirmed.1, 0)?;
-        let provisional = restore_component(provisional.0, provisional.1, provisional.2)?;
-        if !confirmed.members.is_empty()
-            && !(MIN_BATCHES..=MAX_PENALTY_COUNT).contains(&confirmed.batches)
-            || !provisional.members.is_empty()
-                && (provisional.batches == 0
-                    || provisional.batches > provisional.slots
-                    || provisional.slots > MIN_SLOTS
-                    || provisional.batches >= MIN_BATCHES && provisional.slots == MIN_SLOTS
-                    || provisional.members == confirmed.members)
-        {
+        let confirmed = ConfirmedComponent {
+            members: restore_members(confirmed.members)?,
+            penalty_count: confirmed.penalty_count,
+        };
+        let provisional = ReturnStreak {
+            members: restore_members(provisional.members)?,
+            batches: provisional.batches,
+            slots: provisional.slots,
+        };
+        let valid_confirmed = if confirmed.members.is_empty() {
+            confirmed.penalty_count == 0
+        } else {
+            (INITIAL_PENALTY_COUNT..=MAX_PENALTY_COUNT).contains(&confirmed.penalty_count)
+        };
+        let valid_provisional = if provisional.members.is_empty() {
+            provisional.batches == 0 && provisional.slots == 0
+        } else {
+            provisional.batches > 0
+                && provisional.batches <= provisional.slots
+                && provisional.slots <= MIN_SLOTS
+                && !provisional.meets_threshold()
+                && provisional.members != confirmed.members
+        };
+        if !valid_confirmed || !valid_provisional {
             return Err(LoopError("invalid loop component counters"));
         }
         Ok(Self {

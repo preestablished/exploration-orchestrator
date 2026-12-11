@@ -72,7 +72,7 @@ async fn online_confirmation_matches_offline_terminal_component() {
     assert_eq!(report.terminal_sccs.len(), 1);
     assert_eq!(report.terminal_sccs[0].members, state.confirmed().members);
     assert_eq!(state.confirmed().members, [StateHash::new([1; 32])]);
-    assert_eq!(state.confirmed().batches, 3);
+    assert_eq!(state.confirmed().penalty_count, 3);
     assert_eq!(report.counts.resolved_keys, 48);
     assert_eq!(report.counts.distinct_traversal_arcs, 1);
     assert_eq!(checkpoint.frontier[0].visits, 3);

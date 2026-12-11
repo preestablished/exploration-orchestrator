@@ -69,7 +69,8 @@ transition telemetry and shows how to analyze a fake-backed run.
 
 The [plateau ladder amendment](docs/plateau-ladder.md) describes score windows
 and escalation. The [plateau loop signal](docs/plateau-loop-signal.md) describes
-the observed-cycle evidence, candidate bias and recovery rules.
+the observed-cycle evidence, candidate bias and recovery rules. The fake-backed signal and
+parity suites are `plateau_loop_signal` and `loop_signal_parity`.
 
 ```bash
 cargo test --workspace --all-features   # everything, incl. the gated wire tests

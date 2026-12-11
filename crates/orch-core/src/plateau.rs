@@ -420,6 +420,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plateau_loop_step_cannot_be_spent_at_a_configured_cap() {
+        for (cap, windows) in [
+            (EscalationLevel::L0, 0),
+            (EscalationLevel::L1, 1),
+            (EscalationLevel::L2, 2),
+        ] {
+            let mut knobs = EscalationKnobs::from_ladder_config(&LadderConfig::default());
+            knobs.max_level = cap;
+            let mut ladder = EscalationLadder::new(knobs);
+            ladder.set_completed_stall_windows(windows);
+            let mut detector = StallDetector::new(10, 0.001);
+            detector.observe(score(1.0));
+            let flat = detector.observe(score(1.0));
+            let (snapshot, spent) = ladder.apply_observation_with_loop(flat, true);
+            assert!(!spent, "spent a step at {cap:?}");
+            assert_eq!(snapshot.level, cap);
+        }
+    }
+
+    #[test]
     fn plateau_loop_step_caps_and_defers_to_score_window() {
         let mut knobs = EscalationKnobs::from_ladder_config(&LadderConfig::default());
         knobs.max_level = EscalationLevel::L4;

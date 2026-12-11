@@ -50,10 +50,14 @@ impl CommitRules {
 
     /// Ordered decisions route later aliases to the latest retained row.
     pub fn retain_hash(&self, seen: &mut SeenMap, hash: StateHash, node: NodeId) {
+        seen.replace(hash, self.retained_route(seen.get(hash), node));
+    }
+
+    fn retained_route(&self, previous: Option<NodeId>, retained: NodeId) -> NodeId {
         if self.replace_retained_route {
-            seen.replace(hash, node);
+            retained
         } else {
-            seen.insert(hash, node);
+            previous.unwrap_or(retained)
         }
     }
 }
@@ -89,17 +93,6 @@ impl ScoredChild {
     pub const fn goal(mut self) -> Self {
         self.goal = true;
         self
-    }
-    /// Classifies a duplicate without changing visits or the cell mirror.
-    #[must_use]
-    pub fn duplicate_commit(self, seen: &SeenMap) -> Option<ChildCommit> {
-        (!self.prune && self.duplicate).then(|| {
-            ChildCommit::new(
-                CommitDisposition::Discard(DiscardReason::Duplicate),
-                None,
-                seen.get(self.payload.state_hash),
-            )
-        })
     }
 }
 
@@ -266,6 +259,10 @@ impl<'a> BatchCommit<'a> {
         })
     }
 
+    pub fn preview_child(&self, state: &CommitState, child: ScoredChild) -> ChildCommit {
+        plan_child(state, self.parent_score, child, self.rules)
+    }
+
     pub fn apply_child(
         &mut self,
         state: &mut CommitState,
@@ -355,18 +352,13 @@ pub fn preview_batch(
                 CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
                     let node = NodeId::new(next_id);
                     next_id += 1;
-                    if rules.replace_retained_route {
-                        routes.insert(hash, node);
-                    } else {
-                        routes
-                            .entry(hash)
-                            .or_insert_with(|| state.seen.get(hash).unwrap_or(node));
-                    }
-                    *count = count.saturating_add(1);
+                    let previous = routes.get(&hash).copied().or_else(|| state.seen.get(hash));
+                    routes.insert(hash, rules.retained_route(previous, node));
+                    *count = count.checked_add(1).expect("cell count overflow");
                     ChildCommit::new(disposition, Some(node), None)
                 }
                 CommitDisposition::Discard(DiscardReason::Duplicate) => {
-                    *count = count.saturating_add(1);
+                    *count = count.checked_add(1).expect("cell count overflow");
                     let route = routes.get(&hash).copied().or_else(|| state.seen.get(hash));
                     ChildCommit::new(disposition, None, route)
                 }
@@ -376,6 +368,29 @@ pub fn preview_batch(
         .collect())
 }
 
+fn plan_child(
+    state: &CommitState,
+    parent_score: f64,
+    child: ScoredChild,
+    rules: &CommitRules,
+) -> ChildCommit {
+    let disposition = classify_child(
+        rules,
+        parent_score,
+        child,
+        state.cell_mirror.count(child.payload.cell) > 0,
+    );
+    match disposition {
+        CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
+            ChildCommit::new(disposition, Some(state.tree.next_id()), None)
+        }
+        CommitDisposition::Discard(DiscardReason::Duplicate) => {
+            ChildCommit::new(disposition, None, state.seen.get(child.payload.state_hash))
+        }
+        CommitDisposition::Discard(_) => ChildCommit::new(disposition, None, None),
+    }
+}
+
 fn commit_child(
     state: &mut CommitState,
     parent: NodeId,
@@ -383,12 +398,8 @@ fn commit_child(
     child: ScoredChild,
     rules: &CommitRules,
 ) -> Result<ChildCommit, CommitError> {
-    let disposition = classify_child(
-        rules,
-        parent_score,
-        child,
-        state.cell_mirror.count(child.payload.cell) > 0,
-    );
+    let commit = plan_child(state, parent_score, child, rules);
+    let disposition = commit.disposition;
     match disposition {
         CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
             let child_id = state.tree.insert_child(parent, child.payload)?;
@@ -407,9 +418,6 @@ fn commit_child(
             Ok(ChildCommit::new(disposition, Some(child_id), None))
         }
         CommitDisposition::Discard(DiscardReason::Duplicate) => {
-            let commit = child
-                .duplicate_commit(&state.seen)
-                .expect("classified duplicate");
             state.cell_mirror.bump(child.payload.cell);
             if let Some(existing) = commit.duplicate_route {
                 if existing != parent {
@@ -508,6 +516,8 @@ mod tests {
             ScoredChild::new(payload(2, 12.0, 7)).prune(),
             ScoredChild::new(payload(2, 12.0, 7)).duplicate(),
             ScoredChild::new(payload(2, 1.0, 7)),
+            ScoredChild::new(payload(1, 11.0, 99)).duplicate(),
+            ScoredChild::new(payload(3, 1.0, 99)),
         ];
         let before = state.clone();
         let preview = preview_batch(&state, NodeId::ROOT, &children, &rules).unwrap();
@@ -515,6 +525,10 @@ mod tests {
         assert_eq!(preview[2].duplicate_route, preview[1].node_id);
         assert_eq!(
             preview[3].disposition,
+            CommitDisposition::Discard(DiscardReason::Regression)
+        );
+        assert_eq!(
+            preview[5].disposition,
             CommitDisposition::Discard(DiscardReason::Regression)
         );
         assert_eq!(

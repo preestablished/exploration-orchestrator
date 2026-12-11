@@ -585,7 +585,17 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         Sealed,
     }
     let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
-    for (
+    struct Case {
+        failure: Failure,
+        retry_max: u32,
+        expected_faults: usize,
+        expected_puts: usize,
+        success: bool,
+        capture: Capture,
+        observations: usize,
+        events: usize,
+    }
+    for Case {
         failure,
         retry_max,
         expected_faults,
@@ -594,141 +604,141 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         capture,
         observations,
         events,
-    ) in [
-        (
-            Failure::BeforePut(1),
-            0,
-            1,
-            1,
-            false,
-            Capture::Missing,
-            0,
-            0,
-        ),
-        (
-            Failure::BeforePut(2),
-            0,
-            1,
-            2,
-            false,
-            Capture::Unsealed,
-            0,
-            0,
-        ),
-        (
-            Failure::BeforePut(3),
-            0,
-            1,
-            3,
-            false,
-            Capture::Unsealed,
-            1,
-            1,
-        ),
-        (
-            Failure::AfterPut {
+    } in [
+        Case {
+            failure: Failure::BeforePut(1),
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 1,
+            success: false,
+            capture: Capture::Missing,
+            observations: 0,
+            events: 0,
+        },
+        Case {
+            failure: Failure::BeforePut(2),
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 2,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 0,
+            events: 0,
+        },
+        Case {
+            failure: Failure::BeforePut(3),
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 1,
                 fail_confirmation: true,
             },
-            0,
-            2,
-            1,
-            false,
-            Capture::Unsealed,
-            0,
-            0,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 0,
+            expected_faults: 2,
+            expected_puts: 1,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 0,
+            events: 0,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 1,
                 fail_confirmation: false,
             },
-            1,
-            1,
-            3,
-            true,
-            Capture::Sealed,
-            1,
-            1,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 1,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 1,
                 fail_confirmation: false,
             },
-            0,
-            1,
-            3,
-            true,
-            Capture::Sealed,
-            1,
-            1,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 2,
                 fail_confirmation: false,
             },
-            0,
-            1,
-            3,
-            true,
-            Capture::Sealed,
-            1,
-            1,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 2,
                 fail_confirmation: false,
             },
-            1,
-            1,
-            3,
-            true,
-            Capture::Sealed,
-            1,
-            1,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 1,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 3,
                 fail_confirmation: false,
             },
-            0,
-            1,
-            3,
-            true,
-            Capture::Sealed,
-            1,
-            1,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 0,
+            expected_faults: 1,
+            expected_puts: 3,
+            success: true,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 2,
                 fail_confirmation: true,
             },
-            0,
-            2,
-            2,
-            false,
-            Capture::Unsealed,
-            1,
-            0,
-        ),
-        (
-            Failure::AfterPut {
+            retry_max: 0,
+            expected_faults: 2,
+            expected_puts: 2,
+            success: false,
+            capture: Capture::Unsealed,
+            observations: 1,
+            events: 0,
+        },
+        Case {
+            failure: Failure::AfterPut {
                 nth: 3,
                 fail_confirmation: true,
             },
-            0,
-            2,
-            3,
-            false,
-            Capture::Sealed,
-            1,
-            1,
-        ),
+            retry_max: 0,
+            expected_faults: 2,
+            expected_puts: 3,
+            success: false,
+            capture: Capture::Sealed,
+            observations: 1,
+            events: 1,
+        },
     ] {
         let world = FakeWorld::new(GridWorld::three_room());
         let store = SyncAdapter::new(FaultStore::with_metadata_fault(key.clone(), failure));
@@ -782,6 +792,7 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
         if success {
             assert_eq!(signal.prefix(), 1);
         } else {
+            assert_eq!(signal.prefix(), 0);
             assert_eq!(
                 signal.unavailable(),
                 Some(orch_core::loop_signal::Unavailable::TerminalPartial)
@@ -874,7 +885,7 @@ async fn lost_checkpoint_ack_preserves_applied_loop_state_and_ownership() {
                 .restore()
                 .unwrap()
                 .confirmed()
-                .batches,
+                .penalty_count,
             3
         );
     }
@@ -912,8 +923,8 @@ async fn lost_checkpoint_ack_preserves_applied_loop_state_and_ownership() {
     assert_eq!(checkpoint.plateau.level, 1);
     let signal = checkpoint.loop_signal.restore().unwrap();
     assert_eq!(signal.prefix(), 4);
-    assert_eq!(signal.confirmed().batches, 4);
-    assert!(signal.epoch_spent);
+    assert_eq!(signal.confirmed().penalty_count, 4);
+    assert!(signal.epoch_spent());
 
     let replay = replay.0.lock().unwrap();
     assert_eq!(replay.events_of_type("batch-completed").len(), 1);
@@ -1097,6 +1108,7 @@ async fn rebin_failure_checkpoints_after_duplicate_batch_completion() {
         orch_checkpoint::decode_checkpoint(&row.value, EXPERIMENT_ID, &cfg.config_hash).unwrap();
     assert_eq!(checkpoint.status, ExperimentState::Failed);
     assert_eq!(checkpoint.batch_seq, 4);
+    assert_eq!(checkpoint.feature_map_version, 1);
     assert_eq!(
         checkpoint.loop_signal.clone().restore().unwrap().prefix(),
         4
@@ -1124,6 +1136,18 @@ async fn rebin_failure_checkpoints_after_duplicate_batch_completion() {
                 })
                 .unwrap();
         }
+        let metadata = || async {
+            let service = world.store.service();
+            let row = service
+                .lock()
+                .await
+                .get_metadata(GetMetadataRequest {
+                    key: MetadataKey::checkpoint(EXPERIMENT_ID),
+                })
+                .unwrap();
+            row
+        };
+        let before = metadata().await;
         let mut scorer = scripted_scorer(&world, []).await;
         scorer.reject_rebin = reject_rebin;
         let error = run_scripted(
@@ -1136,6 +1160,7 @@ async fn rebin_failure_checkpoints_after_duplicate_batch_completion() {
         )
         .await
         .unwrap_err();
+        assert_eq!(metadata().await, before);
         if reject_rebin {
             assert!(error.message().contains("scripted rebin failure"));
         } else {

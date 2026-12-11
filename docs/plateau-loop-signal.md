@@ -33,7 +33,8 @@ hide exits.
 Confirmation requires three qualifying member-parent batches and at least
 16 verified return slots across that streak. One batch with 16 slots still
 needs two further qualifying batches. With one slot per batch, the streak needs
-16 batches. An unrelated expansion preserves a still-selectable provisional
+16 batches and enough visit and exhaustion headroom to remain selectable.
+The default eight-batch all-duplicate limit evicts a K=1 self-loop first. An unrelated expansion preserves a still-selectable provisional
 component and a confirmed component. A conflicting member observation clears
 the corresponding component, and a changed eligible member set starts a fresh
 streak. An unselectable provisional component is released. A score improvement,
@@ -48,14 +49,18 @@ uses real visits for its exploration bonus. Each completed batch adds one core
 visit to its parent. Each resolved duplicate whose target differs from its
 parent adds a core visit to its target. The store also records self-route
 touches. Ordinary exhaustion still defaults to 64 visits or eight consecutive
-all-duplicate batches. The bias adds pressure before eviction, with an effect
-that can vary by seed.
+all-duplicate batches. A default K=16 batch routed to the opposite member
+adds one visit to the parent, sixteen to the opposite member, and one
+all-duplicate expansion to the parent's streak. Three such qualifying
+batches supply 48 return slots. A singleton self-loop adds one core visit per
+batch, so three batches can confirm with three visits and three
+all-duplicate expansions.
 
 The ordinary score observation runs first. A new threshold may advance the
 ladder by one when the score observation did not change the level, a confirmed
 member remains selectable, and the improvement epoch has its step available.
 The early ceiling is the lesser of L3 and the configured maximum. Only a score
-improvement renews a spent step. L0-only suppresses the bias, step, and
+improvement renews a spent step. Setting `plateau.ladder.max_level` to zero suppresses the bias, step, and
 threshold event.
 
 For example, admit A→B, then observe six returns from B→A, six from A→B and
@@ -97,11 +102,25 @@ evidence. Existing V1 runs require a fresh experiment.
 
 On a threshold crossing the runner emits `loop-stall-detected` with
 `experiment_id`, `batch_seq`, `parent_node_id`, `scc_states` and
-`consecutive_returns` (the qualifying member-batch count).
+`consecutive_returns`. That field counts qualifying member batches. A
+value of three can represent 16 or more verified return slots across
+those batches.
+
 `loop-signal-unavailable` carries `experiment_id`, `batch_seq` and `reason` for
-the first latch. Reasons are `vertex_cap`, `arc_cap`, `sparse_cap`,
-`future_endpoint`, `resume_gap`, `terminal_partial` and `checkpoint_bytes`.
+the first latch. The graph limits use `vertex_cap` and `arc_cap`, and the
+out-of-order sequence limit uses `sparse_cap`. `future_endpoint` indicates
+a verified endpoint outside the admitted graph and current retained
+children. `resume_gap` indicates lost sequence coverage. `terminal_partial`
+indicates a failed checkpoint whose bound extends past the applied graph.
+`checkpoint_bytes` means the combined checkpoint exceeded the metadata
+value limit and the runner tried again with compact loop state.
 Events can repeat across attempts before a successful checkpoint. Use
 experiment ID, event type and batch sequence to deduplicate repeated delivery
 for the same batch. In Fast mode, changed completion order can produce a
 threshold on a different batch.
+
+
+Run the fake-backed signal checks with
+`cargo +1.95.0 test -p orch-server --test plateau_loop_signal`. The
+[execution handoff](../.agents/plans/plateau-loop-signal/04-execution-handoff.md#parity-and-determinism)
+gives the base parity commands and the comparator's negative controls.

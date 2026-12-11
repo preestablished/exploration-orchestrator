@@ -26,12 +26,11 @@ and any loop penalty apply to the combined priority with those same visits
 and cell counts. Dispatch records the current intent hints, which survive
 resume.
 
-The [loop signal](plateau-loop-signal.md) confirms observed cyclic closure
-after at least three eligible member batches and 16 return slots. It adds a
-member penalty from 0.25 to 1.0 and can spend one early level increase in an
-improvement epoch. L0-only disables both effects and suppresses the threshold event. An early step can enter L3.
-L4 and its re-bin require a genuine score window. The evidence note gives the
-graph, probe and checkpoint limits and examples of confirmation and discovery.
+The [loop signal](plateau-loop-signal.md) adds a bounded member penalty and
+can spend one early level increase in an improvement epoch. Setting
+`plateau.ladder.max_level` to zero disables both effects and suppresses the
+threshold event. Only an ordinary score window enters L4 and triggers a re-bin.
+The evidence note gives the exact thresholds, limits and worked examples.
 
 After `batch-completed`, the runner emits `best-score-improved` for a genuine
 improvement and `stall-detected` for each new score window, even if the level

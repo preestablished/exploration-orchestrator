@@ -56,18 +56,18 @@ pub(crate) struct SlotDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SealedSlot {
-    Retained {
-        node: NodeId,
-        hash: StateHash,
-        burst: BurstId,
-        live: bool,
-    },
-    Resolved {
-        node: NodeId,
-        hash: StateHash,
-    },
+    Retained(RetainedSlot),
+    Resolved { node: NodeId, hash: StateHash },
     Unresolved,
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RetainedSlot {
+    pub node: NodeId,
+    pub hash: StateHash,
+    pub burst: BurstId,
+    pub live: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +80,7 @@ pub(crate) struct SealedLoopBatch {
 
 pub(crate) struct SealFacts {
     pub expected: usize,
-    pub retained: BTreeMap<u32, SealedSlot>,
+    pub retained: BTreeMap<u32, RetainedSlot>,
     pub observed_node: NodeId,
     pub score_bits: u64,
     pub raw_goal: bool,
@@ -156,6 +156,10 @@ fn validate_shape(batch: &TransitionBatchV2) -> Result<(), DecodeError> {
     }
     if let Some(decisions) = &batch.decisions {
         if decisions.len() > MAX_JOBS as usize
+            || batch
+                .observations
+                .keys()
+                .any(|&index| index as usize >= decisions.len())
             || decisions.iter().flatten().any(|decision| {
                 let commit = &decision.commit;
                 let retained = matches!(
@@ -186,6 +190,13 @@ fn validate_shape(batch: &TransitionBatchV2) -> Result<(), DecodeError> {
         {
             return Err(DecodeError::Malformed("invalid first-seal summary"));
         }
+        if batch.decisions.as_ref().is_some_and(|decisions| {
+            summary.raw_goal != decisions.iter().flatten().any(|decision| decision.goal)
+        }) {
+            return Err(DecodeError::Malformed(
+                "first-seal goal contradicts staged decisions",
+            ));
+        }
         let mut retained = BTreeSet::new();
         for (index, slot) in summary.slots.iter().enumerate() {
             let observation = batch.observations.get(&(index as u32));
@@ -193,11 +204,30 @@ fn validate_shape(batch: &TransitionBatchV2) -> Result<(), DecodeError> {
                 SealedSlot::Resolved { node, hash } => observation
                     .is_some_and(|obs| obs.matched == Some(node) && obs.state_hash == hash),
                 SealedSlot::Unresolved => observation.is_some_and(|obs| obs.saw_unresolved),
-                SealedSlot::Retained { node, .. } => retained.insert(node),
+                SealedSlot::Retained(slot) => retained.insert(slot.node),
                 SealedSlot::Other => true,
             };
             if !matches_ledger {
                 return Err(DecodeError::Malformed("invalid first-seal slot identity"));
+            }
+            if let Some(decisions) = &batch.decisions {
+                let planned = decisions[index].as_ref();
+                let expected_node = planned.and_then(|decision| decision.commit.node_id);
+                if let SealedSlot::Retained(slot) = slot {
+                    if planned.is_none_or(|decision| {
+                        expected_node != Some(slot.node)
+                            || decision.hash != slot.hash
+                            || decision.burst != slot.burst
+                    }) {
+                        return Err(DecodeError::Malformed(
+                            "sealed retained slot contradicts staged identity",
+                        ));
+                    }
+                } else if expected_node.is_some() {
+                    return Err(DecodeError::Malformed(
+                        "sealed summary omits staged retained slot",
+                    ));
+                }
             }
         }
     }
@@ -491,21 +521,38 @@ impl BatchCapture {
         if batch.parent != self.empty.parent {
             return Err(corrupt("transition batch parent mismatch"));
         }
+        self.validate_capture(&batch)?;
+        Ok(batch)
+    }
+
+    fn validate_capture(&self, batch: &TransitionBatchV2) -> ClientResult<()> {
         for (&index, &hash) in &self.scorable_hashes {
             verify_observation(&batch.observations, index, hash)?;
-        }
-        if let Some(summary) = &batch.summary {
-            for (&index, &expected) in &self.scorable_hashes {
-                if let Some(SealedSlot::Retained { hash, .. } | SealedSlot::Resolved { hash, .. }) =
-                    summary.slots.get(index as usize)
-                {
-                    if *hash != expected {
-                        return Err(corrupt("sealed slot hash contradicts active capture"));
-                    }
-                }
+            if batch
+                .summary
+                .as_ref()
+                .is_some_and(|summary| index as usize >= summary.slots.len())
+                || batch
+                    .decisions
+                    .as_ref()
+                    .is_some_and(|slots| index as usize >= slots.len())
+            {
+                return Err(corrupt("active capture lies outside recorded slots"));
+            }
+            let sealed_hash = match batch
+                .summary
+                .as_ref()
+                .and_then(|summary| summary.slots.get(index as usize))
+            {
+                Some(SealedSlot::Retained(slot)) => Some(slot.hash),
+                Some(SealedSlot::Resolved { hash, .. }) => Some(*hash),
+                _ => None,
+            };
+            if sealed_hash.is_some_and(|expected| expected != hash) {
+                return Err(corrupt("sealed slot hash contradicts active capture"));
             }
         }
-        Ok(batch)
+        Ok(())
     }
 
     pub fn observations(&self) -> &BTreeMap<u32, DuplicateObservation> {
@@ -578,6 +625,8 @@ impl BatchCapture {
         owner: Option<MetadataGeneration>,
         decisions: Vec<Option<SlotDecision>>,
     ) -> ClientResult<()> {
+        // Staging establishes authority for replay before any child effects.
+        // Occurrence and seal merges retain the existing conflict-time check.
         let ledger = Ledger {
             store,
             retry,
@@ -611,9 +660,10 @@ impl BatchCapture {
                 return Ok(());
             }
             if facts.expected > MAX_JOBS as usize
-                || facts.retained.iter().any(|(&index, slot)| {
-                    index as usize >= facts.expected || !matches!(slot, SealedSlot::Retained { .. })
-                })
+                || facts
+                    .retained
+                    .keys()
+                    .any(|&index| index as usize >= facts.expected)
                 || batch
                     .observations
                     .keys()
@@ -624,7 +674,7 @@ impl BatchCapture {
             let slots = (0..facts.expected as u32)
                 .map(|index| {
                     if let Some(&slot) = facts.retained.get(&index) {
-                        return slot;
+                        return SealedSlot::Retained(slot);
                     }
                     match batch.observations.get(&index) {
                         Some(observation) if scorable.contains_key(&index) => {
@@ -679,6 +729,7 @@ impl BatchCapture {
                         let mut batch = current.unwrap_or(&self.empty).clone();
                         change(&mut batch)?;
                         validate_shape(&batch).map_err(decode_error)?;
+                        self.validate_capture(&batch)?;
                         Ok(batch)
                     },
                 )
@@ -842,6 +893,59 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn staged_unsealed_rows_round_trip_and_reject_inconsistent_seals() {
+        let mut row = batch("example");
+        row.summary = None;
+        let hash = StateHash::new([1; 32]);
+        row.decisions = Some(vec![Some(SlotDecision {
+            commit: ChildCommit {
+                disposition: CommitDisposition::Keep,
+                node_id: Some(NodeId::new(1)),
+                duplicate_route: None,
+            },
+            hash,
+            burst: BurstId::new([2; 32]),
+            cell: CellKey::new(3),
+            score_bits: 1.0f64.to_bits(),
+            novelty_bits: 0,
+            goal: false,
+        })]);
+        assert_eq!(
+            decode_batch(&encode(&row), "example", u64::MAX),
+            Ok(row.clone())
+        );
+        let retained = RetainedSlot {
+            node: NodeId::new(1),
+            hash,
+            burst: BurstId::new([2; 32]),
+            live: true,
+        };
+        row.summary = Some(SealedLoopBatch {
+            slots: vec![SealedSlot::Retained(retained)],
+            observed_node: NodeId::new(1),
+            score_bits: 1.0f64.to_bits(),
+            raw_goal: false,
+        });
+        assert_eq!(
+            decode_batch(&encode(&row), "example", u64::MAX),
+            Ok(row.clone())
+        );
+        for bad in [
+            SealedSlot::Retained(RetainedSlot {
+                hash: StateHash::new([3; 32]),
+                ..retained
+            }),
+            SealedSlot::Other,
+        ] {
+            row.summary.as_mut().unwrap().slots[0] = bad;
+            assert!(matches!(
+                decode_batch(&encode(&row), "example", u64::MAX),
+                Err(DecodeError::Malformed(_))
+            ));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn invalid_slot_write_preserves_a_readable_sealed_row() {
         let store = SyncAdapter::new(InMemorySnapshotStore::new());
@@ -856,7 +960,7 @@ mod tests {
             "example",
             0,
             NodeId::ROOT,
-            [(1, StateHash::new([1; 32]))],
+            [(0, StateHash::new([1; 32]))],
         )
         .await
         .unwrap();
@@ -868,18 +972,36 @@ mod tests {
             score_bits: 0,
             raw_goal: false,
         };
-        assert!(batch.seal(&store, &retry, None, facts(2)).await.is_err());
+        let error = batch
+            .seal(&store, &retry, None, facts(2))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ClientErrorKind::DataLoss);
+        assert!(error.message().contains("invalid first-seal summary"));
         assert!(!batch.is_sealed());
         let sealed = batch.seal(&store, &retry, None, facts(1)).await.unwrap();
         assert_eq!(sealed.slots, [SealedSlot::Other]);
-        assert!(batch
-            .record(&store, &retry, None, 0, StateHash::new([1; 32]), None)
+        let row_before = store
+            .get_metadata(GetMetadataRequest {
+                key: MetadataKey::transition_batch("example", 0),
+            })
             .await
-            .is_err());
-        assert!(batch
-            .record(&store, &retry, None, 1, StateHash::new([1; 32]), None)
+            .unwrap();
+        for (index, hash) in [(0, StateHash::new([2; 32])), (1, StateHash::new([1; 32]))] {
+            let error = batch
+                .record(&store, &retry, None, index, hash, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ClientErrorKind::DataLoss);
+            assert!(error.message().contains("outside the captured slot"));
+        }
+        let row_after = store
+            .get_metadata(GetMetadataRequest {
+                key: MetadataKey::transition_batch("example", 0),
+            })
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(row_before, row_after);
         assert!(
             BatchCapture::load(&store, &retry, "example", 0, NodeId::ROOT, [])
                 .await
@@ -1030,6 +1152,7 @@ mod tests {
             .record(&store, &retry, None, 0, hash, Some(NodeId::ROOT))
             .await
             .unwrap();
+        let mut stale = load().await.unwrap();
         let sealed = first
             .seal(
                 &store,
@@ -1052,6 +1175,22 @@ mod tests {
                 hash
             }]
         );
+        let retried = stale
+            .seal(
+                &store,
+                &retry,
+                None,
+                SealFacts {
+                    expected: 1,
+                    retained: BTreeMap::new(),
+                    observed_node: NodeId::ROOT,
+                    score_bits: 1.0f64.to_bits(),
+                    raw_goal: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried, sealed);
         assert!(first.observations()[&0].saw_unresolved);
     }
 

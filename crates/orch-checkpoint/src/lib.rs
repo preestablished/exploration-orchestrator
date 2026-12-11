@@ -9,7 +9,10 @@
 //! field; a pinned golden vector breaks loudly on accidental field
 //! reorders.
 
-use orch_core::types::{CellKey, NodeId, StateHash};
+use orch_core::{
+    loop_signal::LoopSignal,
+    types::{CellKey, NodeId, StateHash},
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -184,6 +187,16 @@ pub fn decode_checkpoint(
     expected_experiment_id: &str,
     expected_config_hash: &[u8; 32],
 ) -> Result<CheckpointV2, CheckpointError> {
+    decode_checkpoint_with_signal(bytes, expected_experiment_id, expected_config_hash)
+        .map(|(checkpoint, _)| checkpoint)
+}
+
+/// Returns the verified checkpoint with its graph already restored.
+pub fn decode_checkpoint_with_signal(
+    bytes: &[u8],
+    expected_experiment_id: &str,
+    expected_config_hash: &[u8; 32],
+) -> Result<(CheckpointV2, LoopSignal), CheckpointError> {
     if bytes.len() > MAX_CHECKPOINT_BYTES {
         return Err(CheckpointError::Decode(
             "checkpoint exceeds 16 MiB".to_owned(),
@@ -203,10 +216,6 @@ pub fn decode_checkpoint(
             "trailing checkpoint bytes".to_owned(),
         ));
     }
-    checkpoint
-        .loop_signal
-        .validate()
-        .map_err(CheckpointError::Decode)?;
     if checkpoint.experiment_id != expected_experiment_id {
         return Err(CheckpointError::Mismatch(format!(
             "checkpoint experiment '{}' != requested '{expected_experiment_id}'",
@@ -219,7 +228,12 @@ pub fn decode_checkpoint(
         ));
     }
     validate_sorted(&checkpoint).map_err(CheckpointError::Decode)?;
-    Ok(checkpoint)
+    let signal = checkpoint
+        .loop_signal
+        .clone()
+        .restore()
+        .map_err(|error| CheckpointError::Decode(error.to_string()))?;
+    Ok((checkpoint, signal))
 }
 
 pub fn encode_intent(intent: &ExpansionIntent) -> Result<Vec<u8>, CheckpointError> {
@@ -253,7 +267,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn sample_checkpoint() -> CheckpointV2 {
+    pub(super) fn sample_checkpoint() -> CheckpointV2 {
         CheckpointV2 {
             version: CHECKPOINT_VERSION,
             experiment_id: "exp-a".to_owned(),
@@ -312,17 +326,33 @@ mod tests {
                     max_level: 4,
                 },
             },
-            loop_signal: (&orch_core::loop_signal::LoopSignal::new(StateHash::new([0xaa; 32])))
+            loop_signal: (&LoopSignal::restore(orch_core::loop_signal::LoopSnapshot {
+                vertices: vec![StateHash::new([0xaa; 32]), StateHash::new([0xbb; 32])],
+                arcs: vec![(0, 0), (1, 1)],
+                prefix: 15,
+                sparse: vec![16],
+                unavailable: None,
+                confirmed: orch_core::loop_signal::ConfirmedComponent {
+                    members: vec![0],
+                    penalty_count: 4,
+                },
+                provisional: orch_core::loop_signal::ReturnStreak {
+                    members: vec![1],
+                    batches: 2,
+                    slots: 9,
+                },
+                epoch_spent: true,
+            })
+            .expect("valid loop fixture"))
                 .into(),
             goal_nodes: vec![NodeId::new(40)],
             status: ExperimentState::Running,
         }
     }
 
-    /// Pinned golden vector: digest of the canonical encoding of
-    /// `sample_checkpoint()`. Breaks loudly on field reorders or type
-    /// changes — bump CHECKPOINT_VERSION instead of editing this.
-    const GOLDEN_CHECKPOINT_DIGEST: &str = "23afc81328e5bd9a215ae80ec7cefbfc";
+    /// Pins the V2 layout, including nonzero counters for both components.
+    /// Change the version when changing an established format.
+    const GOLDEN_CHECKPOINT_DIGEST: &str = "b923a8db5b5044ead8cc5be153c6b4f1";
 
     #[test]
     fn checkpoint_round_trips_and_matches_the_golden_vector() {

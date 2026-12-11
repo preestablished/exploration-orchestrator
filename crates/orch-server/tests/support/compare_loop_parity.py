@@ -71,7 +71,11 @@ def compare_qualifying(base, branch):
     require((uint(level_payload, "previous_level"), uint(level_payload, "level")) == (0, 1),
             "unexpected early escalation")
     remaining = branch[index + 2:]
-    first_intent = next(i for i, line in enumerate(remaining) if line.startswith("PARITY_INTENT "))
+    first_intent = next(
+        (i for i, line in enumerate(remaining) if line.startswith("PARITY_INTENT ")),
+        None,
+    )
+    require(first_intent is not None, "threshold was not followed by a fresh intent")
     require(remaining[:first_intent] == base[index:index + first_intent],
             "unexpected event between the threshold and the affected intent")
     baseline = base[index + first_intent].split()
@@ -82,11 +86,33 @@ def compare_qualifying(base, branch):
             "incorrect length or level at first affected intent")
     require(baseline[4:6] == affected[4:6] and baseline[7] == affected[7],
             "unrelated changes to affected intent")
+    ordinary_at_threshold = lambda timeline: [
+        line for line in timeline
+        if event_fields(line)[0] == ts
+        and event_fields(line)[1] not in (THRESHOLD, "escalation-changed")
+    ]
+    require(ordinary_at_threshold(base) == ordinary_at_threshold(branch),
+            "ordinary events differ at the threshold timestamp")
     for timeline in (base, branch):
         require(sum(event_fields(line)[1] == "escalation-changed" for line in timeline)
                 == int(timeline is branch), "unexpected escalation in qualifying fixture")
         require(not any(event_fields(line)[1] == "loop-signal-unavailable" for line in timeline),
                 "loop signal became unavailable in qualifying fixture")
+
+
+def compare_qualifying_final(base, branch):
+    for trace, length, level in ((base, "120", "0"), (branch, "180", "1")):
+        timeline, checkpoint, _ = trace
+        require(checkpoint == [f"PARITY_CKPT 6 {level} 0"],
+                "unexpected final ladder level or feature-map version")
+        final_intent = next(
+            (line.split() for line in timeline if line.startswith("PARITY_INTENT 5 ")),
+            None,
+        )
+        require(final_intent is not None and len(final_intent) == 8,
+                "missing or malformed final intent")
+        require((final_intent[3], final_intent[6]) == (length, level),
+                "last intent did not retain the expected hint and level")
 
 
 def negative_controls(base, branch):
@@ -129,6 +155,7 @@ def main():
                             for line in branch[0]), "flat-score discovery emitted a loop event")
         else:
             compare_qualifying(base[0], branch[0])
+            compare_qualifying_final(base, branch)
             if args.self_test:
                 negative_controls(base[0], branch[0])
         print(f"PASS {fixture} ({len(base[0])} base / {len(branch[0])} branch chronological records)")

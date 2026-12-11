@@ -2,8 +2,8 @@ use std::{fmt, marker::PhantomData};
 
 use orch_core::{
     loop_signal::{
-        LoopError, LoopSignal, LoopSnapshot, Unavailable, ARC_CAP, PROBE_VERTEX_CAP, SPARSE_CAP,
-        VERTEX_CAP,
+        ConfirmedComponent, LoopError, LoopSignal, LoopSnapshot, ReturnStreak, Unavailable,
+        ARC_CAP, PROBE_VERTEX_CAP, SPARSE_CAP, VERTEX_CAP,
     },
     types::StateHash,
 };
@@ -25,8 +25,8 @@ struct WireSnapshot {
     prefix: u64,
     sparse: Bounded<u64, SPARSE_CAP>,
     unavailable: Option<Unavailable>,
-    confirmed: (Bounded<u32, PROBE_VERTEX_CAP>, u8),
-    provisional: (Bounded<u32, PROBE_VERTEX_CAP>, u8, u8),
+    confirmed: ConfirmedComponent<Bounded<u32, PROBE_VERTEX_CAP>>,
+    provisional: ReturnStreak<Bounded<u32, PROBE_VERTEX_CAP>>,
     epoch_spent: bool,
 }
 
@@ -44,35 +44,38 @@ impl LoopSignalCheckpoint {
             prefix: value.prefix,
             sparse: Bounded(value.sparse),
             unavailable: value.unavailable,
-            confirmed: (Bounded(value.confirmed.0), value.confirmed.1),
-            provisional: (
-                Bounded(value.provisional.0),
-                value.provisional.1,
-                value.provisional.2,
-            ),
+            confirmed: ConfirmedComponent {
+                members: Bounded(value.confirmed.members),
+                penalty_count: value.confirmed.penalty_count,
+            },
+            provisional: ReturnStreak {
+                members: Bounded(value.provisional.members),
+                batches: value.provisional.batches,
+                slots: value.provisional.slots,
+            },
             epoch_spent: value.epoch_spent,
         })
     }
 
     pub fn restore(self) -> Result<LoopSignal, LoopError> {
         let wire = self.0;
-        let (confirmed, confirmed_batches) = wire.confirmed;
-        let (provisional, provisional_batches, provisional_slots) = wire.provisional;
         LoopSignal::restore(LoopSnapshot {
             vertices: wire.vertices.0,
             arcs: wire.arcs.0,
             prefix: wire.prefix,
             sparse: wire.sparse.0,
             unavailable: wire.unavailable,
-            confirmed: (confirmed.0, confirmed_batches),
-            provisional: (provisional.0, provisional_batches, provisional_slots),
+            confirmed: ConfirmedComponent {
+                members: wire.confirmed.members.0,
+                penalty_count: wire.confirmed.penalty_count,
+            },
+            provisional: ReturnStreak {
+                members: wire.provisional.members.0,
+                batches: wire.provisional.batches,
+                slots: wire.provisional.slots,
+            },
             epoch_spent: wire.epoch_spent,
         })
-    }
-
-    pub(super) fn validate(&self) -> Result<(), String> {
-        self.clone().restore().map_err(|error| error.to_string())?;
-        Ok(())
     }
 }
 
@@ -157,8 +160,7 @@ impl<'de, T: Deserialize<'de>, const CAP: usize> Deserialize<'de> for Bounded<T,
 mod tests {
     use super::*;
 
-    #[test]
-    fn structural_limits_fit_loop_checkpoint_budget() {
+    fn maximum_snapshot() -> LoopSnapshot {
         let vertex = |n: u32| {
             let mut hash = [0; 32];
             hash[..4].copy_from_slice(&n.to_be_bytes());
@@ -187,16 +189,28 @@ mod tests {
                 .take(ARC_CAP - arcs.len()),
         );
         assert_eq!(arcs.len(), ARC_CAP);
-        let snapshot = LoopSnapshot {
+        LoopSnapshot {
             vertices,
             arcs,
             prefix: 0,
             sparse: ((u64::MAX - SPARSE_CAP as u64 - 1)..(u64::MAX - 1)).collect(),
             unavailable: None,
-            confirmed: (confirmed, 6),
-            provisional: (provisional, 2, 16),
+            confirmed: ConfirmedComponent {
+                members: confirmed,
+                penalty_count: 6,
+            },
+            provisional: ReturnStreak {
+                members: provisional,
+                batches: 2,
+                slots: 16,
+            },
             epoch_spent: false,
-        };
+        }
+    }
+
+    #[test]
+    fn structural_limits_fit_loop_checkpoint_budget() {
+        let snapshot = maximum_snapshot();
         let wire = LoopSignalCheckpoint::from_snapshot(snapshot.clone());
         let bytes = postcard::to_allocvec(&wire).unwrap();
         let (section, trailer): (&[u8], _) = postcard::take_from_bytes(&bytes).unwrap();
@@ -211,15 +225,74 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_decoder_rejects_invalid_graph_trailing_bytes_and_oversize() {
+        use crate::{decode_checkpoint, encode_checkpoint, CheckpointError, MAX_CHECKPOINT_BYTES};
+        let mut checkpoint = crate::tests::sample_checkpoint();
+        let decode = |bytes: &[u8]| decode_checkpoint(bytes, "exp-a", &[0x11; 32]);
+        let mut bytes = encode_checkpoint(&checkpoint).unwrap();
+        bytes.push(0);
+        assert!(
+            matches!(decode(&bytes), Err(CheckpointError::Decode(message)) if message == "trailing checkpoint bytes")
+        );
+        bytes.resize(MAX_CHECKPOINT_BYTES + 1, 0);
+        assert!(
+            matches!(decode(&bytes), Err(CheckpointError::Decode(message)) if message == "checkpoint exceeds 16 MiB")
+        );
+
+        let mut snapshot = checkpoint.loop_signal.clone().restore().unwrap().snapshot();
+        snapshot.arcs = vec![(0, 2)];
+        checkpoint.loop_signal = LoopSignalCheckpoint::from_snapshot(snapshot);
+        let bytes = encode_checkpoint(&checkpoint).unwrap();
+        assert!(
+            matches!(decode(&bytes), Err(CheckpointError::Decode(message)) if message == "invalid loop vertex index")
+        );
+        assert!(matches!(
+            decode_checkpoint(&bytes, "other", &[0x11; 32]),
+            Err(CheckpointError::Mismatch(_))
+        ));
+    }
+
+    #[test]
     fn oversized_loop_sequences_are_rejected_at_the_length_prefix() {
-        let length = postcard::to_allocvec(&(VERTEX_CAP + 1)).unwrap();
-        let bytes = postcard::to_allocvec(length.as_slice()).unwrap();
+        let mut wire = LoopSignalCheckpoint::from_snapshot(maximum_snapshot()).0;
+        wire.vertices.0.push(StateHash::new([255; 32]));
+        let oversized = postcard::to_allocvec(&wire).unwrap();
+        assert!(oversized.len() < MAX_LOOP_CHECKPOINT_BYTES);
+        let bytes = postcard::to_allocvec(oversized.as_slice()).unwrap();
         assert!(postcard::from_bytes::<LoopSignalCheckpoint>(&bytes).is_err());
     }
 
     #[test]
     fn oversized_loop_section_is_rejected_before_decoding() {
-        let oversized = vec![0u8; MAX_LOOP_CHECKPOINT_BYTES + 1];
+        let wire = LoopSignalCheckpoint::from_snapshot(maximum_snapshot()).0;
+        let mut oversized = postcard::to_allocvec(&wire.vertices).unwrap();
+        oversized.extend(postcard::to_allocvec(&wire.arcs.0.len()).unwrap());
+        for index in wire.arcs.0.iter().flat_map(|&(from, to)| [from, to]) {
+            // Five-byte varints for valid graph indices ordinarily encoded in three.
+            oversized.extend([
+                (index as u8 & 0x7f) | 0x80,
+                ((index >> 7) as u8 & 0x7f) | 0x80,
+                ((index >> 14) as u8 & 0x7f) | 0x80,
+                0x80,
+                0,
+            ]);
+        }
+        oversized.extend(
+            postcard::to_allocvec(&(
+                wire.prefix,
+                &wire.sparse,
+                wire.unavailable,
+                &wire.confirmed,
+                &wire.provisional,
+                wire.epoch_spent,
+            ))
+            .unwrap(),
+        );
+        assert!(oversized.len() > MAX_LOOP_CHECKPOINT_BYTES);
+        assert_eq!(
+            postcard::from_bytes::<WireSnapshot>(&oversized).unwrap(),
+            wire
+        );
         let bytes = postcard::to_allocvec(oversized.as_slice()).unwrap();
         assert!(postcard::from_bytes::<LoopSignalCheckpoint>(&bytes).is_err());
     }
