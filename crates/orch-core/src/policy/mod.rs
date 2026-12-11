@@ -7,11 +7,12 @@ pub mod ucb;
 use core::fmt;
 
 use crate::frontier::{Frontier, FrontierError};
+use crate::loop_signal::MAX_PENALTY;
 use crate::mirror::CellMirror;
 use crate::plateau::{BacktrackKnobs, PlateauKnobs};
 use crate::rng::DeterministicRng;
 use crate::tree::Tree;
-use crate::types::{CellKey, NodeId, Stage};
+use crate::types::{CellKey, NodeId, Stage, StateHash};
 
 pub use crate::types::{PolicyKind, SelectionConfig};
 
@@ -70,6 +71,7 @@ pub struct PolicyContext<'a> {
     /// L3 escalation: shallow candidates (depth at or below the configured
     /// quantile of frontier depths) get a `kappa * novelty` priority bonus.
     pub backtrack: Option<BacktrackKnobs>,
+    loop_penalty: Option<(&'a [StateHash], f64)>,
 }
 
 impl<'a> PolicyContext<'a> {
@@ -88,6 +90,7 @@ impl<'a> PolicyContext<'a> {
             plateau,
             selection,
             backtrack: None,
+            loop_penalty: None,
         }
     }
 
@@ -95,6 +98,14 @@ impl<'a> PolicyContext<'a> {
     #[must_use]
     pub const fn with_backtrack(mut self, backtrack: Option<BacktrackKnobs>) -> Self {
         self.backtrack = backtrack;
+        self
+    }
+
+    /// Applies a bounded penalty to candidates whose hashes are in sorted membership.
+    #[must_use]
+    pub fn with_loop_penalty(mut self, members: &'a [StateHash], decrement: f64) -> Self {
+        self.loop_penalty = (decrement > 0.0 && !members.is_empty())
+            .then_some((members, decrement.min(MAX_PENALTY)));
         self
     }
 
@@ -222,6 +233,12 @@ pub fn candidate_snapshots(context: &PolicyContext<'_>) -> PolicyResult<Vec<Cand
             if record.depth <= cutoff_depth {
                 priority += kappa * novelty;
                 ensure_finite("priority.backtrack", priority)?;
+            }
+        }
+        if let Some((members, decrement)) = context.loop_penalty {
+            if members.binary_search(&record.state_hash).is_ok() {
+                priority -= decrement;
+                ensure_finite("priority.loop", priority)?;
             }
         }
         snapshots.push(CandidateSnapshot {
@@ -377,6 +394,41 @@ mod tests {
     use crate::plateau::{EscalationKnobs, EscalationLevel};
     use crate::tree::{NodePayload, Tree};
     use crate::types::{FrameCount, Novelty, SnapshotRef, Stage, StagedConfig, StateHash};
+
+    #[test]
+    fn policy_loop_adjustment_preserves_visits_and_raw_terms() {
+        let (mut tree, ids) = sample_tree();
+        tree.increment_visits(ids.high).unwrap();
+        let mut frontier = Frontier::new();
+        frontier.insert(ids.low).unwrap();
+        frontier.insert(ids.high).unwrap();
+        let mirror = sample_mirror();
+        let plateau = plateau_knobs();
+        let selection = SelectionConfig::default();
+        let members = [tree.get(ids.high).unwrap().state_hash];
+        let context = || PolicyContext::new(&tree, &frontier, &mirror, &plateau, &selection);
+        let base = context().candidate_snapshots().unwrap();
+        let zero = context()
+            .with_loop_penalty(&members, 0.0)
+            .candidate_snapshots()
+            .unwrap();
+        let biased = context()
+            .with_loop_penalty(&members, 0.25)
+            .candidate_snapshots()
+            .unwrap();
+        let capped = context()
+            .with_loop_penalty(&members, 2.0)
+            .candidate_snapshots()
+            .unwrap();
+        assert_eq!(capped[1].priority, base[1].priority - 1.0);
+        for ((original, zero), biased) in base.iter().zip(zero).zip(biased) {
+            assert_eq!(original.priority.to_bits(), zero.priority.to_bits());
+            assert_eq!(original.visits, biased.visits);
+            assert_eq!(original.priority_terms, biased.priority_terms);
+            let decrement = if original.id == ids.high { 0.25 } else { 0.0 };
+            assert_eq!(biased.priority, original.priority - decrement);
+        }
+    }
 
     #[test]
     fn policy_common_normalizes_scores_and_builds_priority_terms() {

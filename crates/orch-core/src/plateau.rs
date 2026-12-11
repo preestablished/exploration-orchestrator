@@ -372,6 +372,24 @@ impl EscalationLadder {
         self.snapshot()
     }
 
+    pub fn apply_observation_with_loop(
+        &mut self,
+        observation: StallObservation,
+        eligible_early_step: bool,
+    ) -> (EscalationSnapshot, bool) {
+        let previous_level = self.level;
+        let ordinary = self.apply_stall_observation(observation);
+        let spent = eligible_early_step
+            && !observation.improved
+            && self.level == previous_level
+            && self.level < EscalationLevel::L3.min(self.knobs.max_level);
+        if spent {
+            (self.advance_one_stall_window(), true)
+        } else {
+            (ordinary, false)
+        }
+    }
+
     pub fn advance_one_stall_window(&mut self) -> EscalationSnapshot {
         let next = self.level.get().saturating_add(1);
         self.set_level(EscalationLevel::from_capped_u32(next));
@@ -400,6 +418,99 @@ impl EscalationLadder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plateau_loop_step_cannot_be_spent_at_a_configured_cap() {
+        for (cap, windows) in [
+            (EscalationLevel::L0, 0),
+            (EscalationLevel::L1, 1),
+            (EscalationLevel::L2, 2),
+        ] {
+            let mut knobs = EscalationKnobs::from_ladder_config(&LadderConfig::default());
+            knobs.max_level = cap;
+            let mut ladder = EscalationLadder::new(knobs);
+            ladder.set_completed_stall_windows(windows);
+            let mut detector = StallDetector::new(10, 0.001);
+            detector.observe(score(1.0));
+            let flat = detector.observe(score(1.0));
+            let (snapshot, spent) = ladder.apply_observation_with_loop(flat, true);
+            assert!(!spent, "spent a step at {cap:?}");
+            assert_eq!(snapshot.level, cap);
+        }
+    }
+
+    #[test]
+    fn plateau_loop_step_caps_and_defers_to_score_window() {
+        let mut knobs = EscalationKnobs::from_ladder_config(&LadderConfig::default());
+        knobs.max_level = EscalationLevel::L4;
+        let mut ladder = EscalationLadder::new(knobs);
+        let mut detector = StallDetector::new(2, 0.001);
+
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), true)
+                .1
+        );
+        assert!(
+            ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), true)
+                .1
+        );
+        assert_eq!(ladder.snapshot().level, EscalationLevel::L1);
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), false)
+                .1
+        );
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), false)
+                .1
+        );
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), true)
+                .1
+        );
+        assert_eq!(ladder.snapshot().level, EscalationLevel::L2);
+        assert!(
+            ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), true)
+                .1
+        );
+        assert_eq!(ladder.snapshot().level, EscalationLevel::L3);
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), true)
+                .1
+        );
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), true)
+                .1
+        );
+        assert_eq!(ladder.snapshot().level, EscalationLevel::L3);
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(1.0)), true)
+                .1
+        );
+        assert_eq!(ladder.snapshot().l4_rebin.unwrap().feature_map_version, 1);
+        assert!(
+            !ladder
+                .apply_observation_with_loop(detector.observe(score(2.0)), true)
+                .1
+        );
+        assert_eq!(ladder.snapshot().level, EscalationLevel::L0);
+
+        knobs.max_level = EscalationLevel::L0;
+        let mut disabled = EscalationLadder::new(knobs);
+        assert!(
+            !disabled
+                .apply_observation_with_loop(detector.observe(score(2.0)), true)
+                .1
+        );
+    }
 
     #[test]
     fn plateau_stall_detector_window_edges_and_reset_on_improvement() {

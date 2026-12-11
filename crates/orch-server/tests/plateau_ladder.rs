@@ -21,9 +21,9 @@ fn corridor_config(seed: u64, max_level: u32) -> RunnerConfig {
     config.selection.gamma = 0.02;
     config.selection.max_visits_per_node = 1_000_000;
     config.selection.exhaust_after_dup_expansions = 1_000_000;
-    // Measured solve points for this seed: ladder 222, control 324. The
-    // shared budget sits at the midpoint so both outcomes carry >=15%
-    // margin (review finding: no single-expansion cliff).
+    // With this seed, the active ladder reaches the goal after 196 expansions
+    // with loop evidence and 222 on the pinned base. The L0 control exhausts
+    // the shared 273-expansion budget on both revisions.
     config.budgets.max_expansions = 273;
     config.plateau.window_n = 12;
     config.plateau.ladder.backtrack_kappa = 5.0;
@@ -67,10 +67,19 @@ async fn ladder_unsticks_the_corridor_and_the_control_fails_the_budget() {
     // Both arms share the budget; the assertion is the *relative* gap, not
     // a co-tuned cliff (review finding): the ladder run must reach the goal
     // inside the budget the control exhausts, with clear headroom.
-    let (control, _) = run_corridor(seed, 0).await;
-    assert_ne!(
+    let (control, control_sink) = run_corridor(seed, 0).await;
+    {
+        let control_events = control_sink.0.lock().expect("control sink");
+        assert!(control_events
+            .events_of_type("loop-stall-detected")
+            .is_empty());
+        assert!(control_events
+            .events_of_type("escalation-changed")
+            .is_empty());
+    }
+    assert_eq!(
         control.state,
-        ExperimentState::GoalReached,
+        ExperimentState::BudgetExhausted,
         "max_level=0 control must fail the budget: {control:?}"
     );
 
@@ -80,10 +89,16 @@ async fn ladder_unsticks_the_corridor_and_the_control_fails_the_budget() {
         ExperimentState::GoalReached,
         "ladder run must unstick: {ladder:?}"
     );
-    // Headroom: the ladder solved with at least 15% of the shared budget
-    // unspent, so the pass/fail gap is not a single-expansion cliff (the
-    // control side carries the same margin by construction).
+    // Require the active arm to solve with at least 15% of the shared budget
+    // unspent and the control to use the full budget.
     let budget = corridor_config(seed, 4).config.budgets.max_expansions;
+    assert_eq!(control.expansions, budget);
+    assert!(!sink
+        .0
+        .lock()
+        .expect("sink")
+        .events_of_type("loop-stall-detected")
+        .is_empty());
     assert!(
         ladder.expansions * 100 <= budget * 85,
         "ladder must clear the budget with headroom: {} of {budget}",

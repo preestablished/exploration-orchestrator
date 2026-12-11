@@ -9,9 +9,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use orch_checkpoint::decode_checkpoint;
 use orch_checkpoint::{
-    decode_checkpoint, decode_intent, encode_checkpoint, encode_intent, BudgetsUsed, CheckpointV1,
-    ExpansionIntent, ExperimentState, FrontierEntry, IntentKnobs, PlateauCheckpoint,
+    decode_checkpoint_with_signal, decode_intent, encode_checkpoint, encode_intent, BudgetsUsed,
+    CheckpointV2, ExpansionIntent, ExperimentState, FrontierEntry, IntentKnobs, PlateauCheckpoint,
     PlateauKnobsInEffect, RngCheckpoint,
 };
 use orch_clients::{
@@ -23,17 +25,21 @@ use orch_clients::{
         ReplayCommitsRequest, RestoreArchiveRequest, ScoreBatchRequest, ScoreResult, StateInput,
     },
     snapshot_store::{
-        CreateNodeRequest, DeleteMetadataRequest, GetMetadataRequest, MetadataExpectation,
-        MetadataGeneration, MetadataKey, NodeMeta, NodeUpdate, OrderBy, PutMetadataRequest,
-        QueryNodesRequest, UpdateNodesRequest,
+        CreateNodeRequest, DeleteMetadataRequest, GetMetadataRequest, GetNodeRequest,
+        MetadataExpectation, MetadataGeneration, MetadataKey, NodeMeta, NodeUpdate, OrderBy,
+        PutMetadataRequest, QueryNodesRequest, UpdateNodesRequest,
     },
     ClientError, ClientErrorKind, ClientResult,
 };
 use orch_core::{
-    commit::{commit_batch, CommitRules, CommitState, ScoredChild},
+    commit::{
+        classify_child, preview_batch, BatchCommit, CommitError, CommitRules, CommitState,
+        ScoredChild,
+    },
     frontier::Frontier,
+    loop_signal::{LoopBatch, LoopSignal, LoopSlot, LoopVeto, Unavailable},
     mirror::{CellMirror, SeenMap},
-    plateau::{EscalationLadder, EscalationLevel, PlateauKnobs, StallDetector},
+    plateau::{EscalationLadder, EscalationLevel, PlateauKnobs, StallDetector, StallObservation},
     policy::{
         softmax::SoftmaxPolicy, staged::StagedPolicy, ucb::UcbPolicy, PolicyContext, PolicyError,
         SelectionPolicy,
@@ -42,7 +48,8 @@ use orch_core::{
     tree::{NodePayload, Tree},
     types::{
         CommitDisposition, DiscardReason, ExperimentConfig, FiniteF64, FrameCount,
-        GuestInstructions, NodeId, NodeStatus, Novelty, OnGoal, Score, SnapshotRef,
+        GuestInstructions, NodeId, NodeStatus, Novelty, OnGoal, SchedMode, Score, SnapshotRef,
+        StateHash,
     },
 };
 use orch_driver::{
@@ -72,6 +79,7 @@ use crate::{
     config::config_validation_failed_detail,
     events::{self, EventEmitter, PruneReason},
     metrics::{BatchLatencyStage, MetricsRegistry, MetricsStatus},
+    transition_log::{self, BatchCapture, RetainedSlot, SealFacts, SealedSlot, SlotDecision},
     SyncStoreAccess,
 };
 
@@ -80,7 +88,7 @@ use crate::{
 use orch_core::runtime_reasons::cataloged_failed_reason;
 pub use orch_core::runtime_reasons::{
     REASON_ARCHIVE_SEQ_MISMATCH, REASON_CAS_OWNERSHIP_LOST, REASON_FINGERPRINT_MISMATCH,
-    REASON_FRONTIER_EXHAUSTED, REASON_RUNTIME_ERROR,
+    REASON_FRONTIER_EXHAUSTED, REASON_RUNTIME_ERROR, REASON_TRANSITION_LOG_WRITE_FAILED,
 };
 
 /// In-process crash lattice (plan D5 Tier 1): every point in the loop where
@@ -321,6 +329,9 @@ where
     policy: PolicyBox,
     stall: StallDetector,
     ladder: EscalationLadder,
+    loop_signal: LoopSignal,
+    adopted_mirror_rows: BTreeSet<NodeId>,
+    ordered_tail: BTreeSet<NodeId>,
     fingerprints: FingerprintRegistry,
     fingerprint: Option<ConfigFingerprint>,
     batch_seq: u64,
@@ -333,6 +344,8 @@ where
     guest_instructions_used: u64,
     scorer_archive_seq: u64,
     ckpt_generation: Option<MetadataGeneration>,
+    final_checkpoint_safe: bool,
+    pending_scorer_commits: Vec<CommittedState>,
     checkpointed_batch_seq: u64,
     /// Lowest WAL seq that may still exist (truncation cursor).
     wal_floor: u64,
@@ -393,6 +406,7 @@ where
         crash: Option<Box<dyn CrashPolicy>>,
         metrics: Arc<MetricsRegistry>,
     ) -> ClientResult<(Self, RunnerHandle, StartMode)> {
+        transition_log::validate_keys(&cfg.experiment_id)?;
         let mut cfg = cfg;
         let retry = RetryPolicy::from_scheduling(&cfg.config.scheduling);
         let emitter = EventEmitter::new(sink, cfg.run_id.clone(), cfg.producer_id.clone())
@@ -412,14 +426,17 @@ where
             })
             .await;
         let checkpoint = match existing {
-            Ok(response) => Some((
-                decode_checkpoint(&response.value, &cfg.experiment_id, &cfg.config_hash).map_err(
-                    |error| {
-                        ClientError::new(ClientErrorKind::FailedPrecondition, error.to_string())
-                    },
-                )?,
-                response.generation,
-            )),
+            Ok(response) => {
+                let (checkpoint, signal) = decode_checkpoint_with_signal(
+                    &response.value,
+                    &cfg.experiment_id,
+                    &cfg.config_hash,
+                )
+                .map_err(|error| {
+                    ClientError::new(ClientErrorKind::FailedPrecondition, error.to_string())
+                })?;
+                Some((checkpoint, response.generation, signal))
+            }
             Err(error) if error.kind() == ClientErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
@@ -428,7 +445,7 @@ where
         // recompile the coarsened document).
         let feature_map_version = checkpoint
             .as_ref()
-            .map_or(0, |(checkpoint, _)| checkpoint.feature_map_version);
+            .map_or(0, |(checkpoint, _, _)| checkpoint.feature_map_version);
         let (feature_map, rebin) = if feature_map_version == 0 {
             (sources.feature_map.clone(), false)
         } else {
@@ -454,7 +471,7 @@ where
                     config_validation_failed_detail(&[error]),
                 )
             })?;
-        if let Some((checkpoint, _)) = &checkpoint {
+        if let Some((checkpoint, _, _)) = &checkpoint {
             if checkpoint.feature_map_hash != bringup.feature_map_hash {
                 return Err(ClientError::new(
                     ClientErrorKind::FailedPrecondition,
@@ -519,6 +536,9 @@ where
             policy,
             stall: StallDetector::from_knobs(&plateau_knobs),
             ladder: EscalationLadder::from_knobs(&plateau_knobs),
+            loop_signal: LoopSignal::default(),
+            adopted_mirror_rows: BTreeSet::new(),
+            ordered_tail: BTreeSet::new(),
             fingerprints: FingerprintRegistry::new(),
             fingerprint: None,
             batch_seq: 0,
@@ -531,6 +551,8 @@ where
             guest_instructions_used: 0,
             scorer_archive_seq: 0,
             ckpt_generation: None,
+            final_checkpoint_safe: true,
+            pending_scorer_commits: Vec::new(),
             checkpointed_batch_seq: 0,
             wal_floor: 0,
             commits_since_checkpoint: 0,
@@ -548,7 +570,8 @@ where
                 runner.bootstrap_fresh().await?;
                 StartMode::Fresh
             }
-            Some((checkpoint, generation)) => {
+            Some((checkpoint, generation, signal)) => {
+                runner.loop_signal = signal;
                 let seq = checkpoint.batch_seq;
                 runner.resume(checkpoint, generation).await?;
                 StartMode::Resumed {
@@ -610,17 +633,28 @@ where
     }
 
     fn publish_status(&self) {
+        let confirmed_nodes = self.runtimes.len() as u64;
+        let frontier_size = if self.final_checkpoint_safe {
+            self.commit_state.frontier.len() as u64
+        } else {
+            self.commit_state
+                .frontier
+                .deterministic_entries()
+                .into_iter()
+                .filter(|id| self.runtimes.contains_key(id))
+                .count() as u64
+        };
         let _ = self.status_tx.send(StatusSnapshot {
             state: self.status,
             expansions: self.expansions,
-            nodes: self.commit_state.tree.len() as u64,
+            nodes: confirmed_nodes,
             best_score: self.best_score,
             best_node: self.best_node,
             batch_seq: self.batch_seq,
             checkpointed_batch_seq: self.checkpointed_batch_seq,
             escalation_level: self.ladder.level().get(),
             expansions_since_improvement: self.stall.observations_since_improvement(),
-            frontier_size: self.commit_state.frontier.len() as u64,
+            frontier_size,
             children_discarded_dup: self.discarded_dup,
             children_discarded_regression: self.discarded_regression,
             guest_instructions_used: self.guest_instructions_used,
@@ -629,11 +663,11 @@ where
         });
         self.metrics.update_status(MetricsStatus {
             expansions_total: self.expansions,
-            nodes_kept: self.commit_state.tree.len() as u64,
+            nodes_kept: confirmed_nodes,
             nodes_dup: self.discarded_dup,
             nodes_regression: self.discarded_regression,
             best_score: self.best_score.unwrap_or_default(),
-            frontier_size: self.commit_state.frontier.len() as u64,
+            frontier_size,
             archive_cells: 0,
             escalation_level: self.ladder.level().get(),
             slot_utilization: 0.0,
@@ -685,6 +719,7 @@ where
             root.frame_counter,
         );
         self.commit_state = CommitState::from_root(payload);
+        self.loop_signal = LoopSignal::new(payload.state_hash);
         self.runtimes.insert(
             NodeId::ROOT,
             NodeRuntime {
@@ -729,12 +764,13 @@ where
         };
         retry_rpc(&self.retry, || store.create_node(request.clone())).await?;
 
-        self.replay_commits(vec![CommittedState {
+        self.pending_scorer_commits.push(CommittedState {
             state_hash: result.state_hash,
             cell_key: result.novelty_detail.cell_key,
-        }])
-        .await?;
+        });
+        self.replay_pending_commits().await?;
         self.observe_score(NodeId::ROOT, result.progress_score.get());
+        transition_log::write_format(&self.store, &self.retry, &self.cfg.experiment_id).await?;
         // Initial checkpoint: from here on every crash resumes through
         // §8.2 instead of falling back to a fresh bootstrap over a
         // non-empty store.
@@ -746,7 +782,7 @@ where
 
     async fn resume(
         &mut self,
-        checkpoint: CheckpointV1,
+        checkpoint: CheckpointV2,
         generation: MetadataGeneration,
     ) -> ClientResult<()> {
         self.ckpt_generation = Some(generation);
@@ -785,6 +821,9 @@ where
 
         let mut decoded: Vec<(NodeMeta, OrchNodeAttrsV1)> = Vec::with_capacity(nodes.len());
         for node in nodes {
+            if node.experiment_id != self.cfg.experiment_id {
+                return Err(loop_data_loss("node row belongs to a different experiment"));
+            }
             let attrs = decode_node_attrs(&node.attrs)?;
             decoded.push((node, attrs));
         }
@@ -827,28 +866,61 @@ where
         let mut mirror = CellMirror::from_sorted_counts(checkpoint.cell_mirror.clone());
         let mut seen = SeenMap::new();
         for (hash, node) in &checkpoint.seen {
+            if tree
+                .get(*node)
+                .is_none_or(|record| record.state_hash != *hash)
+            {
+                return Err(loop_data_loss(
+                    "checkpoint seen route contradicts durable tree",
+                ));
+            }
             seen.insert(*hash, *node);
         }
         let checkpoint_seen: BTreeSet<_> = checkpoint.seen.iter().map(|(hash, _)| *hash).collect();
         let mut post_checkpoint = Vec::new();
+        let mut caught_up = BTreeSet::new();
         let mut streaks = Vec::new();
+        let ordered_replay = self.deterministic()
+            && !intents.is_empty()
+            && intents
+                .iter()
+                .map(|intent| intent.seq)
+                .eq((checkpoint.batch_seq..).take(intents.len()));
 
         for (meta, attrs) in &decoded {
             let id = meta.node_id;
-            // Post-checkpoint nodes: catch the mirrors up from their attrs.
-            if !checkpoint_seen.contains(&attrs.synth.state_hash)
-                && seen.get(attrs.synth.state_hash).is_none()
-            {
-                seen.insert(attrs.synth.state_hash, id);
-                mirror.bump(attrs.synth.cell_key);
-                if id != NodeId::ROOT {
+            let ordered_tail = ordered_replay && id > checkpoint.last_committed_node;
+            if ordered_tail {
+                self.ordered_tail.insert(id);
+            }
+
+            // Catch the scorer up from durable rows. An ordered tail stays
+            // out of selection state until its own WAL batch adopts it.
+            let hash = attrs.synth.state_hash;
+            if !checkpoint_seen.contains(&hash) {
+                if !ordered_tail && seen.get(hash).is_none() {
+                    seen.insert(hash, id);
+                    mirror.bump(attrs.synth.cell_key);
+                    self.adopted_mirror_rows.insert(id);
+                }
+                if id != NodeId::ROOT && caught_up.insert(hash) {
                     post_checkpoint.push(CommittedState {
-                        state_hash: attrs.synth.state_hash,
+                        state_hash: hash,
                         cell_key: attrs.synth.cell_key,
                     });
                 }
             }
-            match meta.status {
+            let status = if self.deterministic()
+                && meta.status == NodeStatus::Expanded
+                && weights.contains_key(&id)
+            {
+                NodeStatus::Frontier
+            } else {
+                meta.status
+            };
+            match status {
+                NodeStatus::Frontier if ordered_tail => {}
+                NodeStatus::Expanded if ordered_tail => {}
                 NodeStatus::Frontier => {
                     frontier.insert(id).ok();
                     if let Some(entry) = weights.get(&id) {
@@ -861,6 +933,9 @@ where
                 }
                 NodeStatus::Goal => {
                     tree.mark_goal(id).ok();
+                    if self.deterministic() && weights.contains_key(&id) {
+                        frontier.insert(id).ok();
+                    }
                     if !self.goal_nodes.contains(&id) {
                         self.goal_nodes.push(id);
                     }
@@ -919,7 +994,8 @@ where
         // Post-checkpoint states may be replayed again when their WAL batch
         // re-commits below; ReplayCommits is idempotent (seen-set inserts),
         // which the scorer contract guarantees and the fakes implement.
-        self.replay_commits(post_checkpoint).await?;
+        self.pending_scorer_commits = post_checkpoint;
+        self.replay_pending_commits().await?;
 
         // Step 6: synth fingerprint assert (bring-up already ran).
         if checkpoint.synth_config_fingerprint != [0u8; 32] {
@@ -943,9 +1019,32 @@ where
         self.wal_floor = intents
             .first()
             .map_or(checkpoint.batch_seq, |intent| intent.seq);
-        self.replay_queue = intents.into();
-
         self.expansions = checkpoint.expansions;
+        if self
+            .loop_signal
+            .admitted_hashes()
+            .any(|hash| !checkpoint_seen.contains(&hash))
+        {
+            return Err(loop_data_loss(
+                "checkpoint loop graph references an unknown hash",
+            ));
+        }
+        if self.deterministic()
+            && self.loop_signal.unavailable().is_none()
+            && self.loop_signal.prefix() > checkpoint.batch_seq
+        {
+            return Err(loop_data_loss(
+                "ordered loop prefix exceeds the checkpoint bound",
+            ));
+        }
+        if !self.loop_signal.covers_resume(
+            checkpoint.batch_seq,
+            next_seq,
+            intents.iter().map(|intent| intent.seq),
+        ) {
+            self.latch_loop(Unavailable::ResumeGap, self.expansions);
+        }
+        self.replay_queue = intents.into();
         self.guest_instructions_used = checkpoint.budgets_used.guest_instructions;
         self.best_score = checkpoint.plateau.best_score;
         let knobs = PlateauKnobs::from_plateau_config(&self.cfg.config.plateau);
@@ -984,7 +1083,7 @@ where
     /// landed.
     async fn load_wal_entries(
         &mut self,
-        checkpoint: &CheckpointV1,
+        checkpoint: &CheckpointV2,
     ) -> ClientResult<Vec<ExpansionIntent>> {
         let store = self.store.clone();
 
@@ -1084,7 +1183,7 @@ where
             .failure_reason
             .as_deref()
             .is_some_and(|reason| reason.starts_with(REASON_CAS_OWNERSHIP_LOST));
-        if !ownership_lost {
+        if !ownership_lost && self.final_checkpoint_safe {
             if let Err(error) = self.checkpoint().await {
                 if self.failure_reason.is_none() {
                     self.status = ExperimentState::Failed;
@@ -1096,7 +1195,7 @@ where
         Ok(RunOutcome {
             state: self.status,
             expansions: self.expansions,
-            nodes: self.commit_state.tree.len() as u64,
+            nodes: self.runtimes.len() as u64,
             best_score: self.best_score,
             goal_nodes: self.goal_nodes.clone(),
             failure_reason: self.failure_reason.clone(),
@@ -1131,10 +1230,11 @@ where
         // deterministic mode (§8.2 step 2). Each surviving intent re-runs
         // its pure jobs and re-commits with adoption of already-committed
         // children, reproducing the original run's effects exactly.
-        while let Some(intent) = self.replay_queue.pop_front() {
+        while !self.replay_queue.is_empty() {
             if !self.handle_control(pipeline, inflight).await? {
                 return Ok(());
             }
+            let intent = self.replay_queue.pop_front().expect("replay intent");
             self.dispatch_replay(pipeline, &intent).await?;
             let done = pipeline.next_completed().await?.ok_or_else(|| {
                 ClientError::new(ClientErrorKind::Internal, "pipeline ended during replay")
@@ -1157,6 +1257,7 @@ where
             }
         }
 
+        self.adopted_mirror_rows.clear();
         self.run_loop(pipeline, inflight).await
     }
 
@@ -1331,7 +1432,15 @@ where
                 &knobs,
                 &selection,
             )
-            .with_backtrack(backtrack);
+            .with_backtrack(backtrack)
+            .with_loop_penalty(
+                &self.loop_signal.confirmed().members,
+                if self.loop_enabled() {
+                    self.loop_signal.penalty()
+                } else {
+                    0.0
+                },
+            );
             match self.policy.select(&context, &mut rng) {
                 Ok(choice) => choice,
                 Err(PolicyError::EmptyCandidateSet) => return Ok(None),
@@ -1470,6 +1579,7 @@ where
         done: BatchResult,
         intent: &ExpansionIntent,
     ) -> ClientResult<Option<NodeId>> {
+        let expected = validate_result_slots(&done, intent)?;
         let jobs: Vec<&JobResult> = done
             .jobs
             .iter()
@@ -1514,67 +1624,70 @@ where
             .await?
         };
 
-        // Scored children; a guest_hang child routes through the prune rule
-        // so it commits frontier-ineligible.
-        let mut sibling_hashes = BTreeSet::new();
-        let mut children = Vec::with_capacity(scorable.len());
-        for (job, result) in scorable.iter().zip(&results) {
-            let capture = job.capture.as_ref().expect("scorable");
-            let novelty = Novelty::new(
-                self.commit_state
-                    .cell_mirror
-                    .novelty(result.novelty_detail.cell_key),
-            )
-            .map_err(|error| {
-                ClientError::new(ClientErrorKind::Internal, format!("novelty: {error}"))
-            })?;
-            let payload = NodePayload::new(
-                capture.snapshot,
-                result.progress_score,
-                novelty,
-                result.novelty_detail.cell_key,
-                result.state_hash,
-                result.stage,
-                capture.frame_counter,
-            );
-            let sibling_duplicate = !sibling_hashes.insert(result.state_hash);
-            let mut child = ScoredChild::new(payload);
-            if result.duplicate || sibling_duplicate {
-                child = child.duplicate();
-            }
-            if result.prune || job.verdict == JobVerdict::GuestHang {
-                child = child.prune();
-            }
-            if result.goal_hit {
-                child = child.goal();
-            }
-            children.push(child);
-        }
-
+        let children = self.scored_children(&scorable, &results)?;
         self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
         self.ensure_checkpoint_owner("node-commit").await?;
+        let mut transition = BatchCapture::load(
+            &self.store,
+            &self.retry,
+            &self.cfg.experiment_id,
+            done.seq,
+            done.parent,
+            scorable
+                .iter()
+                .zip(&results)
+                .map(|(job, result)| (job.job_idx, result.state_hash)),
+        )
+        .await?;
 
         let rules = CommitRules::from_config(&self.cfg.config);
-        let outcome = commit_batch(&mut self.commit_state, done.parent, &children, &rules)
-            .map_err(|error| {
-                ClientError::new(
-                    ClientErrorKind::Internal,
-                    format!("commit failed: {error:?}"),
-                )
-            })?;
+        let decisions = self
+            .stage_decisions(
+                &mut transition,
+                expected,
+                done.parent,
+                &scorable,
+                &children,
+                &rules,
+            )
+            .await?;
+        let mut batch =
+            BatchCommit::new(&self.commit_state, done.parent, &rules).map_err(commit_error)?;
 
         // Store writes + events per the commit rules.
         let ts = self.expansions;
-        let mut committed_states = Vec::new();
         let mut committed_count = 0u64;
         let mut discarded_count = 0u64;
         let mut best_committed: Option<(NodeId, f64)> = None;
-        for (index, (job, child_commit)) in scorable.iter().zip(&outcome.child_commits).enumerate()
-        {
+        let mut retained = BTreeMap::new();
+        for (index, (job, child)) in scorable.iter().zip(children).enumerate() {
             if index > 0 && index == scorable.len() / 2 {
                 self.crash_check(CrashPoint::MidBatchCommit)?;
             }
             let result = &results[index];
+            let planned = batch.preview_child(&self.commit_state, child);
+            if let Some(slots) = &decisions {
+                let staged = slots[job.job_idx as usize]
+                    .as_ref()
+                    .expect("validated staged slot");
+                if staged.commit != planned {
+                    return Err(loop_data_loss("live commit contradicts staged decision"));
+                }
+            }
+            if planned.disposition == CommitDisposition::Discard(DiscardReason::Duplicate) {
+                self.record_duplicate(
+                    &mut transition,
+                    &done,
+                    job.job_idx,
+                    result.state_hash,
+                    planned.duplicate_route,
+                )
+                .await?;
+            }
+            let child_commit = batch
+                .apply_child(&mut self.commit_state, child)
+                .map_err(commit_error)?;
+            debug_assert_eq!(*child_commit, planned);
             match child_commit.node_id {
                 Some(node_id) => {
                     let (payload, status) = {
@@ -1587,8 +1700,9 @@ where
                     };
                     self.create_child_node(node_id, done.parent, job, result, status)
                         .await?;
+                    retained.insert(job.job_idx, retained_slot(job, node_id, payload.state_hash));
                     self.crash_check(CrashPoint::AfterCreateNode)?;
-                    committed_states.push(CommittedState {
+                    self.pending_scorer_commits.push(CommittedState {
                         state_hash: payload.state_hash,
                         cell_key: payload.cell,
                     });
@@ -1689,6 +1803,7 @@ where
         }
 
         // Parent bookkeeping (rules 4/5).
+        let outcome = batch.finish(&mut self.commit_state).map_err(commit_error)?;
         let parent_status = self
             .commit_state
             .tree
@@ -1714,29 +1829,24 @@ where
             );
         }
 
-        self.replay_commits(committed_states).await?;
-
-        self.expansions += 1;
-        self.commits_since_checkpoint += 1;
-        self.emitter.emit(
-            ts,
-            "batch-completed",
-            events::batch_completed_payload(
-                done.seq,
-                done.parent,
-                committed_count,
-                discarded_count,
-            ),
-        );
-
-        // Plateau observation on the batch's best committed score (or the
-        // parent's when nothing committed — still an observation).
-        let observed = best_committed
-            .map(|(_, score)| score)
-            .unwrap_or_else(|| parent_score(&self.commit_state, done.parent));
-        let observed_node = best_committed.map_or(done.parent, |(node, _)| node);
-        self.observe_score(observed_node, observed);
-        self.maybe_rebin().await?;
+        self.complete_sealed_batch(
+            &mut transition,
+            &done,
+            SealFacts {
+                expected,
+                retained,
+                observed_node: best_committed.map_or(done.parent, |(node, _)| node),
+                score_bits: best_committed
+                    .map_or_else(
+                        || parent_score(&self.commit_state, done.parent),
+                        |(_, score)| score,
+                    )
+                    .to_bits(),
+                raw_goal: results.iter().any(|result| result.goal_hit),
+            },
+            (committed_count, discarded_count),
+        )
+        .await?;
 
         if let Some(goal) = outcome.goal_node {
             if !self.goal_nodes.contains(&goal) {
@@ -1798,12 +1908,8 @@ where
         Ok(())
     }
 
-    /// Replay-exact commit (§8.2 step 2): children the original run already
-    /// committed are adopted (their tree/seen/mirror effects landed during
-    /// resume adoption); everything else recomputes through the commit
-    /// rules with duplicate verdicts derived from the orchestrator's own
-    /// SeenMap (bitwise equal to the scorer's verdict on fakes, whose dedup
-    /// is the same seen-set — disclosed).
+    /// Adopt durable children and replay the remaining work. Ordered mode
+    /// follows staged decisions. Fast preserves its SeenMap classification.
     async fn commit_replayed(
         &mut self,
         done: BatchResult,
@@ -1811,6 +1917,7 @@ where
     ) -> ClientResult<Option<NodeId>> {
         use orch_core::commit::update_parent_exhaustion;
 
+        let expected = validate_result_slots(&done, intent)?;
         let jobs: Vec<&JobResult> = done
             .jobs
             .iter()
@@ -1854,23 +1961,92 @@ where
 
         self.crash_check(CrashPoint::BeforeCommitOwnerCheck)?;
         self.ensure_checkpoint_owner("node-commit").await?;
+        let mut transition = BatchCapture::load(
+            &self.store,
+            &self.retry,
+            &self.cfg.experiment_id,
+            done.seq,
+            done.parent,
+            scorable
+                .iter()
+                .zip(&results)
+                .map(|(job, result)| (job.job_idx, result.state_hash)),
+        )
+        .await?;
 
         let rules = CommitRules::from_config(&self.cfg.config);
+        let children = if self.deterministic() && transition.decisions().is_none() {
+            self.scored_children(&scorable, &results)?
+        } else {
+            Vec::new()
+        };
+        let decisions = self
+            .stage_decisions(
+                &mut transition,
+                expected,
+                done.parent,
+                &scorable,
+                &children,
+                &rules,
+            )
+            .await?;
+        if let Some(slots) = &decisions {
+            for (job, result) in scorable.iter().zip(&results) {
+                let decision = slots[job.job_idx as usize]
+                    .as_ref()
+                    .expect("validated staged slot");
+                if decision.hash != result.state_hash
+                    || decision.burst != job.burst.burst.burst_id
+                    || decision.cell != result.novelty_detail.cell_key
+                {
+                    return Err(loop_data_loss("replayed slot contradicts staged identity"));
+                }
+            }
+        }
+        let mut retained = BTreeMap::new();
+
+        for (&index, observation) in transition.observations() {
+            if observation.saw_unresolved {
+                self.emit_duplicate_transition(&done, index, observation.state_hash, None);
+            }
+            if let Some(matched) = observation.matched {
+                self.emit_duplicate_transition(&done, index, observation.state_hash, Some(matched));
+            }
+        }
+
         let parent = done.parent;
         let parent_score_value = parent_score(&self.commit_state, parent);
         let ts = self.expansions;
-        let mut committed_states = Vec::new();
         let mut committed_count = 0u64;
         let mut discarded_count = 0u64;
         let mut best_committed: Option<(NodeId, f64)> = None;
         let mut goal_node: Option<NodeId> = None;
-        let mut all_duplicate = !scorable.is_empty();
+        let mut duplicate_slots = 0;
 
         for (index, (job, result)) in scorable.iter().zip(&results).enumerate() {
             if index > 0 && index == scorable.len() / 2 {
                 self.crash_check(CrashPoint::MidBatchCommit)?;
             }
             let capture = job.capture.as_ref().expect("scorable");
+            let decision = decisions
+                .as_ref()
+                .and_then(|slots| slots[job.job_idx as usize].as_ref());
+            let frozen;
+            let result = if let Some(decision) = decision {
+                frozen = ScoreResult {
+                    progress_score: Score::new(f64::from_bits(decision.score_bits))
+                        .map_err(loop_data_loss)?,
+                    goal_hit: decision.goal,
+                    novelty_detail: orch_clients::scorer::NoveltyDetail {
+                        cell_key: decision.cell,
+                        ..result.novelty_detail
+                    },
+                    ..result.clone()
+                };
+                &frozen
+            } else {
+                result
+            };
             let hash = result.state_hash;
             let cell = result.novelty_detail.cell_key;
 
@@ -1880,34 +2056,69 @@ where
                 let adopted = self.commit_state.tree.get(existing).is_some_and(|record| {
                     record.parent == Some(parent) && record.state_hash == hash
                 });
+                if decision.is_some_and(|slot| !adopted || slot.commit.node_id != Some(existing)) {
+                    return Err(loop_data_loss("adopted child contradicts staged identity"));
+                }
                 if adopted {
-                    all_duplicate = false;
-                    committed_count += 1;
-                    committed_states.push(CommittedState {
-                        state_hash: hash,
-                        cell_key: cell,
-                    });
                     let record = self
                         .commit_state
                         .tree
                         .get(existing)
                         .expect("adopted node in tree");
-                    if best_committed.is_none_or(|(_, best)| record.score.get() > best) {
-                        best_committed = Some((existing, record.score.get()));
+                    if decision.is_some_and(|slot| {
+                        let kept = slot.commit.disposition == CommitDisposition::Keep;
+                        record.cell != slot.cell
+                            || record.score.get().to_bits() != slot.score_bits
+                            || record.goal != (kept && slot.goal)
+                            || (record.status == NodeStatus::Pruned) == kept
+                    }) {
+                        return Err(loop_data_loss(
+                            "adopted child contradicts staged score, cell, or disposition",
+                        ));
                     }
-                    if record.goal && goal_node.is_none() {
+                    let (score, goal) = (record.score.get(), record.goal);
+                    retained.insert(job.job_idx, retained_slot(job, existing, hash));
+                    if let Some(decision) = decision {
+                        self.ordered_tail.remove(&existing);
+                        if decision.commit.disposition == CommitDisposition::Keep
+                            && !self.commit_state.frontier.contains(existing)
+                        {
+                            self.commit_state
+                                .frontier
+                                .insert(existing)
+                                .map_err(loop_data_loss)?;
+                        }
+                        rules.retain_hash(&mut self.commit_state.seen, hash, existing);
+                        if !self.adopted_mirror_rows.remove(&existing) {
+                            self.commit_state.cell_mirror.bump(cell);
+                        }
+                    }
+                    committed_count += 1;
+                    self.pending_scorer_commits.push(CommittedState {
+                        state_hash: hash,
+                        cell_key: cell,
+                    });
+                    if best_committed.is_none_or(|(_, best)| score > best) {
+                        best_committed = Some((existing, score));
+                    }
+                    if goal && goal_node.is_none() {
                         goal_node = Some(existing);
                     }
                     continue;
                 }
             }
 
-            let prune = result.prune || job.verdict == JobVerdict::GuestHang;
-            let duplicate = self.commit_state.seen.get(hash).is_some();
-            let novelty =
-                Novelty::new(self.commit_state.cell_mirror.novelty(cell)).map_err(|error| {
-                    ClientError::new(ClientErrorKind::Internal, format!("novelty: {error}"))
-                })?;
+            if decision
+                .and_then(|slot| slot.commit.node_id)
+                .is_some_and(|id| id != self.commit_state.tree.next_id())
+            {
+                return Err(loop_data_loss("staged retained id is not next"));
+            }
+            let novelty = Novelty::new(decision.map_or_else(
+                || self.commit_state.cell_mirror.novelty(cell),
+                |slot| f64::from_bits(slot.novelty_bits),
+            ))
+            .map_err(loop_data_loss)?;
             let payload = NodePayload::new(
                 capture.snapshot,
                 result.progress_score,
@@ -1918,36 +2129,124 @@ where
                 capture.frame_counter,
             );
 
-            if prune {
-                all_duplicate = false;
-                match rules.prune_action {
-                    orch_core::types::PruneAction::Drop => {
-                        discarded_count += 1;
+            let disposition = decision.map_or_else(
+                || {
+                    let child = ScoredChild {
+                        payload,
+                        duplicate: self.commit_state.seen.get(hash).is_some(),
+                        prune: result.prune || job.verdict == JobVerdict::GuestHang,
+                        goal: result.goal_hit,
+                    };
+                    classify_child(
+                        &rules,
+                        parent_score_value,
+                        child,
+                        self.commit_state.cell_mirror.count(cell) > 0,
+                    )
+                },
+                |slot| slot.commit.disposition,
+            );
+            match disposition {
+                CommitDisposition::Discard(DiscardReason::PruneDrop) => {
+                    discarded_count += 1;
+                }
+                CommitDisposition::Discard(DiscardReason::Duplicate) => {
+                    let route = decision.map_or_else(
+                        || self.commit_state.seen.get(hash),
+                        |slot| slot.commit.duplicate_route,
+                    );
+                    self.record_duplicate(&mut transition, &done, job.job_idx, hash, route)
+                        .await?;
+                    discarded_count += 1;
+                    self.discarded_dup += 1;
+                    duplicate_slots += 1;
+                    self.commit_state.cell_mirror.bump(cell);
+                    if let Some(existing) = route {
+                        if existing != parent {
+                            self.commit_state.tree.increment_visits(existing).ok();
+                        }
+                        self.update_node(NodeUpdate {
+                            node_id: existing,
+                            status: None,
+                            progress_score: None,
+                            novelty_score: None,
+                            visit_count_delta: 1,
+                            expand_count_delta: 0,
+                            touch_visited: true,
+                            attrs: None,
+                        })
+                        .await?;
                     }
-                    orch_core::types::PruneAction::Exhausted => {
-                        let node_id = self
-                            .commit_state
+                    self.emitter.emit(
+                        ts,
+                        "node-pruned",
+                        events::node_pruned_payload(parent, PruneReason::Duplicate, None),
+                    );
+                }
+                CommitDisposition::Discard(DiscardReason::Regression) => {
+                    discarded_count += 1;
+                    self.discarded_regression += 1;
+                    self.emitter.emit(
+                        ts,
+                        "node-pruned",
+                        events::node_pruned_payload(parent, PruneReason::Regression, None),
+                    );
+                }
+                CommitDisposition::Keep | CommitDisposition::PrunedExhausted => {
+                    let pruned = disposition == CommitDisposition::PrunedExhausted;
+                    let node_id = self
+                        .commit_state
+                        .tree
+                        .insert_child(parent, payload)
+                        .map_err(|error| {
+                            ClientError::new(
+                                ClientErrorKind::Internal,
+                                format!("replay insert failed: {error:?}"),
+                            )
+                        })?;
+                    self.commit_state.ensure_tracking(node_id);
+                    rules.retain_hash(&mut self.commit_state.seen, hash, node_id);
+                    self.commit_state.cell_mirror.bump(cell);
+                    if !pruned && (self.deterministic() || !result.goal_hit) {
+                        self.commit_state
+                            .frontier
+                            .insert(node_id)
+                            .map_err(loop_data_loss)?;
+                    }
+                    let status = if pruned {
+                        self.commit_state
                             .tree
-                            .insert_child(parent, payload)
-                            .map_err(|error| {
-                                ClientError::new(
-                                    ClientErrorKind::Internal,
-                                    format!("replay insert failed: {error:?}"),
-                                )
-                            })?;
-                        self.commit_state.ensure_tracking(node_id);
-                        self.commit_state.tree.mark_pruned(node_id).ok();
-                        self.commit_state.seen.insert(hash, node_id);
-                        self.commit_state.cell_mirror.bump(cell);
-                        self.create_child_node(node_id, parent, job, result, NodeStatus::Pruned)
-                            .await?;
-                        self.crash_check(CrashPoint::AfterCreateNode)?;
-                        self.register_committed_child(node_id, job, hash, cell);
-                        committed_count += 1;
-                        committed_states.push(CommittedState {
-                            state_hash: hash,
-                            cell_key: cell,
-                        });
+                            .mark_pruned(node_id)
+                            .map_err(loop_data_loss)?;
+                        NodeStatus::Pruned
+                    } else if result.goal_hit {
+                        self.commit_state
+                            .tree
+                            .mark_goal(node_id)
+                            .map_err(loop_data_loss)?;
+                        goal_node.get_or_insert(node_id);
+                        NodeStatus::Goal
+                    } else {
+                        NodeStatus::Frontier
+                    };
+                    self.create_child_node(node_id, parent, job, result, status)
+                        .await?;
+                    self.crash_check(CrashPoint::AfterCreateNode)?;
+                    retained.insert(job.job_idx, retained_slot(job, node_id, hash));
+                    self.register_committed_child(node_id, job, hash, cell);
+                    committed_count += 1;
+                    self.pending_scorer_commits.push(CommittedState {
+                        state_hash: hash,
+                        cell_key: cell,
+                    });
+                    // Fast replay has historically omitted a newly pruned
+                    // child from its ordinary score observation.
+                    if (!pruned || self.deterministic())
+                        && best_committed.is_none_or(|(_, best)| payload.score.get() > best)
+                    {
+                        best_committed = Some((node_id, payload.score.get()));
+                    }
+                    if pruned {
                         self.emitter.emit(
                             ts,
                             "node-pruned",
@@ -1957,103 +2256,24 @@ where
                                 Some(node_id),
                             ),
                         );
+                    } else {
+                        let features = decoded_pairs(&self.cfg.config, &self.bringup, result);
+                        self.emitter.emit(
+                            ts,
+                            "node-added",
+                            events::node_added_payload(
+                                node_id,
+                                parent,
+                                payload.score.get(),
+                                payload.novelty_at_commit.get(),
+                                payload.cell.get(),
+                                u32::from(payload.stage.get()),
+                                &features,
+                            ),
+                        );
                     }
                 }
-                continue;
             }
-
-            if duplicate {
-                discarded_count += 1;
-                self.discarded_dup += 1;
-                self.commit_state.cell_mirror.bump(cell);
-                let route = self.commit_state.seen.get(hash);
-                if let Some(existing) = route {
-                    if existing != parent {
-                        self.commit_state.tree.increment_visits(existing).ok();
-                    }
-                    self.update_node(NodeUpdate {
-                        node_id: existing,
-                        status: None,
-                        progress_score: None,
-                        novelty_score: None,
-                        visit_count_delta: 1,
-                        expand_count_delta: 0,
-                        touch_visited: true,
-                        attrs: None,
-                    })
-                    .await?;
-                }
-                self.emitter.emit(
-                    ts,
-                    "node-pruned",
-                    events::node_pruned_payload(parent, PruneReason::Duplicate, None),
-                );
-                continue;
-            }
-
-            all_duplicate = false;
-            let worse = payload.score.get() + rules.epsilon_keep < parent_score_value;
-            let known_cell = self.commit_state.cell_mirror.count(cell) > 0;
-            if worse && known_cell {
-                discarded_count += 1;
-                self.discarded_regression += 1;
-                self.emitter.emit(
-                    ts,
-                    "node-pruned",
-                    events::node_pruned_payload(parent, PruneReason::Regression, None),
-                );
-                continue;
-            }
-
-            let node_id = self
-                .commit_state
-                .tree
-                .insert_child(parent, payload)
-                .map_err(|error| {
-                    ClientError::new(
-                        ClientErrorKind::Internal,
-                        format!("replay insert failed: {error:?}"),
-                    )
-                })?;
-            self.commit_state.ensure_tracking(node_id);
-            self.commit_state.seen.insert(hash, node_id);
-            self.commit_state.cell_mirror.bump(cell);
-            let status = if result.goal_hit {
-                self.commit_state.tree.mark_goal(node_id).ok();
-                if goal_node.is_none() {
-                    goal_node = Some(node_id);
-                }
-                NodeStatus::Goal
-            } else {
-                self.commit_state.frontier.insert(node_id).ok();
-                NodeStatus::Frontier
-            };
-            self.create_child_node(node_id, parent, job, result, status)
-                .await?;
-            self.crash_check(CrashPoint::AfterCreateNode)?;
-            self.register_committed_child(node_id, job, hash, cell);
-            committed_count += 1;
-            committed_states.push(CommittedState {
-                state_hash: hash,
-                cell_key: cell,
-            });
-            if best_committed.is_none_or(|(_, best)| payload.score.get() > best) {
-                best_committed = Some((node_id, payload.score.get()));
-            }
-            let features = decoded_pairs(&self.cfg.config, &self.bringup, result);
-            self.emitter.emit(
-                ts,
-                "node-added",
-                events::node_added_payload(
-                    node_id,
-                    parent,
-                    payload.score.get(),
-                    payload.novelty_at_commit.get(),
-                    payload.cell.get(),
-                    u32::from(payload.stage.get()),
-                    &features,
-                ),
-            );
         }
 
         // Rules 4/5 exactly as commit_batch applies them.
@@ -2071,7 +2291,7 @@ where
             &mut self.commit_state,
             parent,
             parent_visits,
-            all_duplicate,
+            !scorable.is_empty() && duplicate_slots == scorable.len(),
             &rules,
         )
         .map_err(|error| {
@@ -2105,20 +2325,27 @@ where
             );
         }
 
-        self.replay_commits(committed_states).await?;
-        self.expansions += 1;
-        self.commits_since_checkpoint += 1;
-        self.emitter.emit(
-            ts,
-            "batch-completed",
-            events::batch_completed_payload(done.seq, parent, committed_count, discarded_count),
-        );
-        let observed = best_committed
-            .map(|(_, score)| score)
-            .unwrap_or_else(|| parent_score(&self.commit_state, parent));
-        let observed_node = best_committed.map_or(parent, |(node, _)| node);
-        self.observe_score(observed_node, observed);
-        self.maybe_rebin().await?;
+        self.complete_sealed_batch(
+            &mut transition,
+            &done,
+            SealFacts {
+                expected,
+                retained,
+                observed_node: best_committed.map_or(parent, |(node, _)| node),
+                score_bits: best_committed
+                    .map_or_else(
+                        || parent_score(&self.commit_state, parent),
+                        |(_, score)| score,
+                    )
+                    .to_bits(),
+                raw_goal: decisions.as_ref().map_or_else(
+                    || results.iter().any(|result| result.goal_hit),
+                    |decisions| decisions.iter().flatten().any(|decision| decision.goal),
+                ),
+            },
+            (committed_count, discarded_count),
+        )
+        .await?;
 
         if let Some(goal) = goal_node {
             if !self.goal_nodes.contains(&goal) {
@@ -2138,6 +2365,275 @@ where
             return Ok(Some(goal));
         }
         Ok(None)
+    }
+
+    fn deterministic(&self) -> bool {
+        self.cfg.config.scheduling.mode == SchedMode::Deterministic
+    }
+
+    fn loop_enabled(&self) -> bool {
+        self.cfg.config.plateau.ladder.max_level > 0
+    }
+
+    fn scored_children(
+        &self,
+        scorable: &[&JobResult],
+        results: &[ScoreResult],
+    ) -> ClientResult<Vec<ScoredChild>> {
+        // Scored children; a guest_hang child routes through the prune rule
+        // so it commits frontier-ineligible.
+        let mut sibling_hashes = BTreeSet::new();
+        let mut children = Vec::with_capacity(scorable.len());
+        for (job, result) in scorable.iter().zip(results) {
+            let capture = job.capture.as_ref().expect("scorable");
+            let novelty = Novelty::new(
+                self.commit_state
+                    .cell_mirror
+                    .novelty(result.novelty_detail.cell_key),
+            )
+            .map_err(|error| {
+                ClientError::new(ClientErrorKind::Internal, format!("novelty: {error}"))
+            })?;
+            let payload = NodePayload::new(
+                capture.snapshot,
+                result.progress_score,
+                novelty,
+                result.novelty_detail.cell_key,
+                result.state_hash,
+                result.stage,
+                capture.frame_counter,
+            );
+            let sibling_duplicate = !sibling_hashes.insert(result.state_hash);
+            let mut child = ScoredChild::new(payload);
+            if result.duplicate || sibling_duplicate {
+                child = child.duplicate();
+            }
+            if result.prune || job.verdict == JobVerdict::GuestHang {
+                child = child.prune();
+            }
+            if result.goal_hit {
+                child = child.goal();
+            }
+            children.push(child);
+        }
+
+        Ok(children)
+    }
+
+    async fn stage_decisions(
+        &mut self,
+        transition: &mut BatchCapture,
+        expected: usize,
+        parent: NodeId,
+        jobs: &[&JobResult],
+        children: &[ScoredChild],
+        rules: &CommitRules,
+    ) -> ClientResult<Option<Vec<Option<SlotDecision>>>> {
+        if !self.deterministic() {
+            if transition.decisions().is_some() {
+                return Err(loop_data_loss(
+                    "Fast transition has deterministic decisions",
+                ));
+            }
+            return Ok(None);
+        }
+        if let Some(slots) = transition.decisions() {
+            if slots.len() != expected
+                || slots.iter().flatten().count() != jobs.len()
+                || jobs.iter().any(|job| slots[job.job_idx as usize].is_none())
+            {
+                return Err(loop_data_loss(
+                    "replayed job slots contradict staged decisions",
+                ));
+            }
+            return Ok(Some(slots.to_vec()));
+        }
+        if transition.is_sealed() || !transition.observations().is_empty() {
+            return Err(loop_data_loss(
+                "deterministic transition lacks staged decisions",
+            ));
+        }
+        if jobs.iter().any(|job| {
+            self.node_bursts
+                .contains_key(&(parent, job.burst.burst.burst_id))
+        }) {
+            return Err(loop_data_loss(
+                "durable child predates deterministic decisions",
+            ));
+        }
+        if jobs.len() != children.len() {
+            return Err(loop_data_loss("scorable jobs and preview inputs differ"));
+        }
+        let preview =
+            preview_batch(&self.commit_state, parent, children, rules).map_err(commit_error)?;
+        let mut slots = vec![None; expected];
+        for ((job, child), commit) in jobs.iter().zip(children).zip(preview) {
+            slots[job.job_idx as usize] = Some(SlotDecision {
+                commit,
+                burst: job.burst.burst.burst_id,
+                hash: child.payload.state_hash,
+                cell: child.payload.cell,
+                score_bits: child.payload.score.get().to_bits(),
+                novelty_bits: child.payload.novelty_at_commit.get().to_bits(),
+                goal: child.goal,
+            });
+        }
+        transition
+            .stage(
+                &self.store,
+                &self.retry,
+                self.ckpt_generation,
+                slots.clone(),
+            )
+            .await?;
+        Ok(Some(slots))
+    }
+
+    async fn complete_sealed_batch(
+        &mut self,
+        transition: &mut BatchCapture,
+        done: &BatchResult,
+        facts: SealFacts,
+        (committed, discarded): (u64, u64),
+    ) -> ClientResult<()> {
+        self.replay_pending_commits().await?;
+        let (expected, attempt_node, attempt_bits, attempt_goal) = (
+            facts.expected,
+            facts.observed_node,
+            facts.score_bits,
+            facts.raw_goal,
+        );
+        let seal = transition
+            .seal(&self.store, &self.retry, self.ckpt_generation, facts)
+            .await?;
+        let tree = &self.commit_state.tree;
+        let parent_hash = tree
+            .get(done.parent)
+            .ok_or_else(|| loop_data_loss("missing sealed parent"))?
+            .state_hash;
+        if seal.slots.len() != expected
+            || !tree.get(seal.observed_node).is_some_and(|record| {
+                (record.id == done.parent || record.parent == Some(done.parent))
+                    && record.score.get().to_bits() == seal.score_bits
+                    && (record.id == done.parent || seal.slots.iter().any(|slot|
+                        matches!(slot, SealedSlot::Retained(retained) if retained.node == record.id)))
+            })
+        {
+            return Err(loop_data_loss(
+                "invalid sealed score observation or slot count",
+            ));
+        }
+        let slots = seal
+            .slots
+            .iter()
+            .map(|slot| {
+                Ok(match *slot {
+                    SealedSlot::Retained(RetainedSlot {
+                        node,
+                        hash,
+                        burst,
+                        live,
+                    }) => {
+                        if self.node_bursts.get(&(done.parent, burst)) != Some(&node)
+                            || !tree.get(node).is_some_and(|record| {
+                                record.parent == Some(done.parent) && record.state_hash == hash
+                            })
+                        {
+                            return Err(loop_data_loss("invalid sealed retained child"));
+                        }
+                        LoopSlot::Retained { hash, live }
+                    }
+                    SealedSlot::Resolved { node, hash } => {
+                        if tree
+                            .get(node)
+                            .is_none_or(|record| record.state_hash != hash)
+                        {
+                            return Err(loop_data_loss("invalid sealed duplicate target"));
+                        }
+                        LoopSlot::Resolved(hash)
+                    }
+                    SealedSlot::Unresolved => LoopSlot::Unresolved,
+                    SealedSlot::Other => LoopSlot::Other,
+                })
+            })
+            .collect::<ClientResult<Vec<_>>>()?;
+        let (node, bits, goal) = if self.deterministic() {
+            (seal.observed_node, seal.score_bits, seal.raw_goal)
+        } else {
+            (attempt_node, attempt_bits, attempt_goal)
+        };
+        let ts = self.expansions;
+        self.expansions += 1;
+        self.commits_since_checkpoint += 1;
+        self.emitter.emit(
+            ts,
+            "batch-completed",
+            events::batch_completed_payload(done.seq, done.parent, committed, discarded),
+        );
+
+        let previous_level = self.ladder.level();
+        let observation = self.record_score(node, f64::from_bits(bits));
+        let selectable = |members: &[StateHash]| {
+            self.commit_state.frontier.entries().iter().any(|&id| {
+                self.commit_state.tree.get(id).is_some_and(|record| {
+                    record.is_frontier_candidate()
+                        && members.binary_search(&record.state_hash).is_ok()
+                })
+            })
+        };
+        let outcome = self
+            .loop_signal
+            .apply(
+                LoopBatch {
+                    seq: done.seq,
+                    parent: parent_hash,
+                    slots: &slots,
+                },
+                LoopVeto {
+                    score_improved: observation.is_some_and(|obs| obs.improved),
+                    invalid_score: observation.is_none(),
+                    goal,
+                },
+                selectable,
+            )
+            .map_err(loop_data_loss)?;
+        let threshold = outcome.threshold_crossing.filter(|_| self.loop_enabled());
+        if let Some(crossing) = threshold {
+            self.emitter.emit(
+                self.expansions,
+                "loop-stall-detected",
+                events::loop_stall_payload(
+                    &self.cfg.experiment_id,
+                    done.seq,
+                    done.parent,
+                    crossing.states,
+                    crossing.batches,
+                ),
+            );
+        }
+        if let Some(reason) = outcome.unavailable {
+            self.emit_loop_unavailable(reason, done.seq);
+        }
+        if let Some(observation) = observation {
+            self.loop_signal
+                .apply_ladder_observation(&mut self.ladder, observation, threshold);
+        }
+        self.emit_escalation(previous_level);
+        self.maybe_rebin().await
+    }
+
+    fn emit_loop_unavailable(&mut self, reason: Unavailable, seq: u64) {
+        self.emitter.emit(
+            self.expansions,
+            "loop-signal-unavailable",
+            events::loop_unavailable_payload(&self.cfg.experiment_id, seq, reason),
+        );
+    }
+
+    fn latch_loop(&mut self, reason: Unavailable, seq: u64) {
+        if self.loop_signal.latch(reason).is_some() {
+            self.emit_loop_unavailable(reason, seq);
+        }
     }
 
     fn register_committed_child(
@@ -2165,12 +2661,17 @@ where
     }
 
     fn observe_score(&mut self, node: NodeId, score_value: f64) {
+        let previous_level = self.ladder.level();
+        if let Some(observation) = self.record_score(node, score_value) {
+            self.ladder.apply_stall_observation(observation);
+            self.emit_escalation(previous_level);
+        }
+    }
+
+    fn record_score(&mut self, node: NodeId, score_value: f64) -> Option<StallObservation> {
         let ts = self.expansions;
         let previous_best = self.best_score;
-        let previous_level = self.ladder.level();
-        let Ok(score) = Score::new(score_value) else {
-            return;
-        };
+        let score = Score::new(score_value).ok()?;
         let observation = self.stall.observe(score);
         if observation.improved
             && previous_best.is_none_or(|best| observation.best_score.get() > best)
@@ -2197,12 +2698,16 @@ where
                 ),
             );
         }
-        let snapshot = self.ladder.apply_stall_observation(observation);
-        if snapshot.level != previous_level {
+        Some(observation)
+    }
+
+    fn emit_escalation(&mut self, previous_level: EscalationLevel) {
+        let level = self.ladder.level();
+        if level != previous_level {
             self.emitter.emit(
-                ts,
+                self.expansions,
                 "escalation-changed",
-                events::escalation_changed_payload(snapshot.level.get(), previous_level.get()),
+                events::escalation_changed_payload(level.get(), previous_level.get()),
             );
         }
     }
@@ -2251,6 +2756,9 @@ where
         result: &ScoreResult,
         status: NodeStatus,
     ) -> ClientResult<()> {
+        // Callers assign the child in memory before creating its row. Keep
+        // the prior checkpoint and WAL if the store cannot confirm that row.
+        self.final_checkpoint_safe = false;
         let capture = job.capture.as_ref().expect("scorable job has a capture");
         let mut attrs = OrchNodeAttrsV1::new(
             capture.machine_config_hash,
@@ -2287,12 +2795,48 @@ where
             attrs: encode_node_attrs(&attrs)?,
             input_log_container: None,
         };
-        // CreateNode is idempotent on (experiment_id, node_id): blind retry.
-        match retry_rpc(&self.retry, || store.create_node(request.clone())).await {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == ClientErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(error),
-        }
+        // A concurrent create can return a row whose immutable identity is different.
+        let row = match retry_rpc(&self.retry, || store.create_node(request.clone())).await {
+            Ok(response) => Ok(response.node),
+            Err(error) if error.kind() == ClientErrorKind::AlreadyExists => {
+                self.ensure_checkpoint_owner("child-create-conflict")
+                    .await?;
+                retry_rpc(&self.retry, || {
+                    store.get_node(GetNodeRequest {
+                        experiment_id: request.experiment_id.clone(),
+                        node_id,
+                    })
+                })
+                .await
+                .map(|response| response.node)
+            }
+            Err(error) => return Err(error),
+        };
+        let verified = row.and_then(|row| {
+            let same_attrs = if row.attrs == request.attrs {
+                true
+            } else {
+                let actual = decode_node_attrs(&row.attrs)?;
+                actual.synth.state_hash == result.state_hash
+                    && actual.synth.created_by_burst.as_ref() == Some(&job.burst)
+            };
+            if row.experiment_id != request.experiment_id
+                || row.node_id != node_id
+                || row.parent_node_id != Some(parent)
+                || row.snapshot_ref != request.snapshot_ref
+                || row.input_log_id != request.input_log_id
+                || !same_attrs
+            {
+                return Err(ClientError::new(
+                    ClientErrorKind::DataLoss,
+                    format!("stored identity differs for child {}", node_id.get()),
+                ));
+            }
+            Ok(())
+        });
+        verified?;
+        self.final_checkpoint_safe = true;
+        Ok(())
     }
 
     async fn update_node(&mut self, update: NodeUpdate) -> ClientResult<()> {
@@ -2304,6 +2848,51 @@ where
         retry_rpc(&self.retry, || store.update_nodes(request.clone()))
             .await
             .map(|_| ())
+    }
+
+    async fn record_duplicate(
+        &mut self,
+        transition: &mut BatchCapture,
+        done: &BatchResult,
+        index: u32,
+        hash: orch_core::types::StateHash,
+        route: Option<NodeId>,
+    ) -> ClientResult<()> {
+        for matched in transition
+            .record(
+                &self.store,
+                &self.retry,
+                self.ckpt_generation,
+                index,
+                hash,
+                route,
+            )
+            .await?
+        {
+            self.emit_duplicate_transition(done, index, hash, matched);
+        }
+        Ok(())
+    }
+
+    fn emit_duplicate_transition(
+        &mut self,
+        done: &BatchResult,
+        job_idx: u32,
+        hash: orch_core::types::StateHash,
+        matched: Option<NodeId>,
+    ) {
+        self.emitter.emit(
+            self.expansions,
+            "duplicate-transition",
+            events::duplicate_transition_payload(
+                &self.cfg.experiment_id,
+                done.parent,
+                matched,
+                hash,
+                done.seq,
+                job_idx,
+            ),
+        );
     }
 
     async fn score_batch(
@@ -2321,21 +2910,39 @@ where
         };
         let response = retry_rpc(&self.retry, || scorer.score_batch(request.clone())).await?;
         self.scorer_archive_seq = response.archive_seq;
+        if response.client_batch_id != request.client_batch_id
+            || response.results.len() != request.states.len()
+            || response
+                .results
+                .iter()
+                .zip(&request.states)
+                .any(|(result, input)| result.node_ref != input.node_ref)
+        {
+            return Err(ClientError::new(
+                ClientErrorKind::DataLoss,
+                "ScoreBatch response does not match request",
+            ));
+        }
         Ok(response.results)
     }
 
-    async fn replay_commits(&mut self, states: Vec<CommittedState>) -> ClientResult<()> {
-        if states.is_empty() {
+    async fn replay_pending_commits(&mut self) -> ClientResult<()> {
+        if self.pending_scorer_commits.is_empty() {
             return Ok(());
         }
         let scorer = self.scorer.clone();
         let request = ReplayCommitsRequest {
             experiment_id: self.cfg.experiment_id.clone(),
-            states,
+            states: std::mem::take(&mut self.pending_scorer_commits),
         };
-        retry_rpc(&self.retry, || scorer.replay_commits(request.clone()))
-            .await
-            .map(|_| ())
+        if let Err(error) = retry_rpc(&self.retry, || scorer.replay_commits(request.clone())).await
+        {
+            // ReplayCommits is idempotent. Keep the confirmed prefix available
+            // for terminal checkpoint recovery if a response could not be confirmed.
+            self.pending_scorer_commits = request.states;
+            return Err(error);
+        }
+        Ok(())
     }
 
     // ── checkpoint (§8 lockstep) ────────────────────────────────────────────
@@ -2368,6 +2975,7 @@ where
         // upstream for pause/stop paths).
         let checkpoint_id = format!("ckpt-{}", self.expansions);
         self.crash_check(CrashPoint::BeforeCheckpointArchive)?;
+        self.replay_pending_commits().await?;
         let scorer = self.scorer.clone();
         let archive_request = CheckpointArchiveRequest {
             experiment_id: self.cfg.experiment_id.clone(),
@@ -2396,10 +3004,61 @@ where
         }
         self.crash_check(CrashPoint::AfterCheckpointArchive)?;
 
-        let checkpoint =
-            self.build_checkpoint(&checkpoint_id, &archive.archive_ref, archive.archive_seq)?;
-        let bytes = encode_checkpoint(&checkpoint)
-            .map_err(|error| ClientError::new(ClientErrorKind::Internal, error.to_string()))?;
+        let bound = self.effective_checkpoint_seq();
+        let prefix = self.loop_signal.prefix();
+        if prefix < bound && self.status == ExperimentState::Failed {
+            self.latch_loop(Unavailable::TerminalPartial, bound);
+        } else if self.deterministic()
+            && self.loop_signal.unavailable().is_none()
+            && prefix != bound
+        {
+            return Err(loop_data_loss(
+                "ordered loop prefix disagrees with the checkpoint bound",
+            ));
+        }
+        let checkpoint = self.build_checkpoint(
+            bound,
+            &checkpoint_id,
+            &archive.archive_ref,
+            archive.archive_seq,
+        )?;
+        self.persist_checkpoint(checkpoint).await?;
+
+        // WAL truncation: the checkpoint covers every batch below the
+        // effective seq. While WAL replay is still outstanding (a Pause or
+        // goal checkpoint can fire mid-replay) the effective seq is capped
+        // at the first un-replayed intent, so queued replays are never
+        // truncated and a restart re-loads a batch_seq that still points at
+        // them (review finding).
+        self.crash_check(CrashPoint::BeforeWalDelete)?;
+        let store = self.store.clone();
+        for seq in self.wal_floor..bound {
+            let delete = DeleteMetadataRequest {
+                key: MetadataKey::wal(&self.cfg.experiment_id, seq),
+                expected_generation: MetadataExpectation::unconditional(),
+            };
+            match retry_rpc(&self.retry, || store.delete_metadata(delete.clone())).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == ClientErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.wal_floor = bound;
+        self.crash_check(CrashPoint::AfterWalDelete)?;
+
+        self.checkpointed_batch_seq = bound;
+        self.commits_since_checkpoint = 0;
+        self.last_checkpoint_at = tokio::time::Instant::now();
+        self.emitter.emit(
+            self.expansions,
+            "checkpoint",
+            events::checkpoint_payload(self.batch_seq, self.expansions, archive.archive_seq),
+        );
+        Ok(())
+    }
+
+    async fn persist_checkpoint(&mut self, checkpoint: CheckpointV2) -> ClientResult<()> {
+        let bytes = self.encode_checkpoint_for_store(checkpoint)?;
 
         self.crash_check(CrashPoint::BeforeCasPut)?;
         let store = self.store.clone();
@@ -2431,47 +3090,45 @@ where
         };
         self.ckpt_generation = Some(response.generation);
         self.crash_check(CrashPoint::AfterCasPut)?;
-
-        // WAL truncation: the checkpoint covers every batch below the
-        // effective seq. While WAL replay is still outstanding (a Pause or
-        // goal checkpoint can fire mid-replay) the effective seq is capped
-        // at the first un-replayed intent, so queued replays are never
-        // truncated and a restart re-loads a batch_seq that still points at
-        // them (review finding).
-        let effective_seq = self.effective_checkpoint_seq();
-        self.crash_check(CrashPoint::BeforeWalDelete)?;
-        let store = self.store.clone();
-        for seq in self.wal_floor..effective_seq {
-            let delete = DeleteMetadataRequest {
-                key: MetadataKey::wal(&self.cfg.experiment_id, seq),
-                expected_generation: MetadataExpectation::unconditional(),
-            };
-            match retry_rpc(&self.retry, || store.delete_metadata(delete.clone())).await {
-                Ok(_) => {}
-                Err(error) if error.kind() == ClientErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        self.wal_floor = effective_seq;
-        self.crash_check(CrashPoint::AfterWalDelete)?;
-
-        self.checkpointed_batch_seq = effective_seq;
-        self.commits_since_checkpoint = 0;
-        self.last_checkpoint_at = tokio::time::Instant::now();
-        self.emitter.emit(
-            self.expansions,
-            "checkpoint",
-            events::checkpoint_payload(self.batch_seq, self.expansions, archive.archive_seq),
-        );
         Ok(())
+    }
+
+    fn encode_checkpoint_for_store(
+        &mut self,
+        mut checkpoint: CheckpointV2,
+    ) -> ClientResult<Vec<u8>> {
+        let bound = checkpoint.batch_seq;
+        let encode = |checkpoint: &CheckpointV2| {
+            encode_checkpoint(checkpoint)
+                .map_err(|error| ClientError::new(ClientErrorKind::Internal, error.to_string()))
+        };
+        let mut bytes = encode(&checkpoint)?;
+        if bytes.len() > orch_checkpoint::MAX_CHECKPOINT_BYTES
+            && self.loop_signal.unavailable().is_none()
+        {
+            self.latch_loop(Unavailable::CheckpointBytes, bound);
+            checkpoint.loop_signal = (&self.loop_signal).into();
+            bytes = encode(&checkpoint)?;
+        }
+        if bytes.len() > orch_checkpoint::MAX_CHECKPOINT_BYTES {
+            return Err(ClientError::new(
+                ClientErrorKind::Internal,
+                format!(
+                    "checkpoint exceeds {} MiB",
+                    orch_checkpoint::MAX_CHECKPOINT_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        Ok(bytes)
     }
 
     fn build_checkpoint(
         &self,
+        bound: u64,
         checkpoint_id: &str,
         archive_ref: &str,
         archive_seq: u64,
-    ) -> ClientResult<CheckpointV1> {
+    ) -> ClientResult<CheckpointV2> {
         let mut frontier_entries = Vec::new();
         for id in self.commit_state.frontier.deterministic_entries() {
             let record = self.commit_state.tree.get(id).ok_or_else(|| {
@@ -2490,14 +3147,19 @@ where
         let seen = self.commit_state.seen.sorted_entries();
 
         let knobs = PlateauKnobs::from_plateau_config(&self.cfg.config.plateau);
-        Ok(CheckpointV1 {
+        Ok(CheckpointV2 {
             version: orch_checkpoint::CHECKPOINT_VERSION,
             experiment_id: self.cfg.experiment_id.clone(),
             config_hash: self.cfg.config_hash,
             last_committed_node: NodeId::new(
-                self.commit_state.tree.next_id().get().saturating_sub(1),
+                self.ordered_tail
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| self.commit_state.tree.next_id())
+                    .get()
+                    .saturating_sub(1),
             ),
-            batch_seq: self.effective_checkpoint_seq(),
+            batch_seq: bound,
             expansions: self.expansions,
             budgets_used: BudgetsUsed {
                 nodes: self.commit_state.tree.len() as u64,
@@ -2543,6 +3205,7 @@ where
                     max_level: knobs.ladder.max_level.get(),
                 },
             },
+            loop_signal: (&self.loop_signal).into(),
             goal_nodes: self.goal_nodes.clone(),
             status: self.status,
         })
@@ -2551,8 +3214,54 @@ where
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
+fn commit_error(error: CommitError) -> ClientError {
+    ClientError::new(
+        ClientErrorKind::Internal,
+        format!("commit failed: {error:?}"),
+    )
+}
+
 fn cap_from(value: u64) -> Option<GuestInstructions> {
     (value > 0).then(|| GuestInstructions::new(value))
+}
+
+fn loop_data_loss(detail: impl std::fmt::Display) -> ClientError {
+    ClientError::new(ClientErrorKind::DataLoss, detail.to_string())
+}
+
+fn retained_slot(job: &JobResult, node: NodeId, hash: StateHash) -> RetainedSlot {
+    RetainedSlot {
+        node,
+        hash,
+        burst: job.burst.burst.burst_id,
+        live: job.verdict == JobVerdict::Ok,
+    }
+}
+
+fn validate_result_slots(done: &BatchResult, intent: &ExpansionIntent) -> ClientResult<usize> {
+    if done.seq == u64::MAX {
+        return Err(loop_data_loss("invalid completed batch sequence"));
+    }
+    if done.seq != intent.seq || done.parent != intent.node {
+        return Err(loop_data_loss(
+            "completed batch contradicts dispatch intent",
+        ));
+    }
+    let expected = intent.knobs.k as usize;
+    if expected > 256 {
+        return Err(loop_data_loss("invalid expected slot count"));
+    }
+    let mut seen = BTreeSet::new();
+    for job in &done.jobs {
+        let index = match job {
+            JobOutcome::Completed(job) => job.job_idx,
+            JobOutcome::Abandoned { job_idx, .. } => *job_idx,
+        };
+        if index as usize >= expected || !seen.insert(index) {
+            return Err(loop_data_loss("invalid completed job index"));
+        }
+    }
+    Ok(expected)
 }
 
 fn parent_score(state: &CommitState, parent: NodeId) -> f64 {
@@ -2666,3 +3375,7 @@ impl PolicyBox {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "experiment/transition_tests.rs"]
+mod transition_tests;

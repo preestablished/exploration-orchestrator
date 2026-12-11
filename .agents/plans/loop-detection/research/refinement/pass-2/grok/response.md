@@ -1,0 +1,17 @@
+The plan is executable. Do not change the fast-mode WAL cutoff. No material incompatibility with the requested outcomes.
+
+**WAL cutoff.** `batch_seq` advances at dispatch (`experiment.rs:1421`), and `effective_checkpoint_seq` is that value once the replay queue is empty (`experiment.rs:2346–2349`). A later `checkpoint` deletes WAL in `[wal_floor, effective_seq)` (`experiment.rs:2444–2455`). That can drop intents for batches not yet committed. Capping the checkpoint at the oldest uncommitted seq would keep those intents, but it would also keep already-sealed higher seqs in the replay window. Replay classifies in dispatch order (`experiment.rs:1130–1143`), not arrival order, and the duplicate path bumps visits again (`experiment.rs:1965–1984`). A sparse later commit would run twice. That changes visit counts and plateau behavior, which the request says to leave alone.
+
+Normal completion does not need that cap. Budget and stop drain inflight work, `run` then checkpoints (`experiment.rs:1082–1094`), and every dispatched seq has already been committed and sealed. The acceptance check that sealed batch count equals expansions is the right contract.
+
+Ordinary failure is covered by suppressing only the final checkpoint when a commit returns before a successful seal. In the single-inflight case the intent is still above `wal_floor`, so resume can finish it. If an earlier fast-mode checkpoint already deleted that WAL, suppression cannot restore it. The duplicate is kept only if its metadata put landed; otherwise the seq stays missing or unsealed and the report says so. That matches the stated contract: the checkpoint bound is a scan limit, not proof of exhaustive coverage. `load_wal_entries` (`experiment.rs:1018–1045`) remains the authority for which intents still exist.
+
+**Pre-seal.** Journal failure after the retry budget is `REASON_TRANSITION_LOG_WRITE_FAILED` and is not a sealed batch. A later non-journal error keeps its original reason. SIGKILL still returns at `experiment.rs:1071–1074` with no checkpoint. Ownership loss still skips the checkpoint. No unsealed record is deleted.
+
+**Replay authority.** A stored `(parent, state_hash)` keeps its matched route, including `None`, even when replay adopts or takes a non-duplicate branch. Conflicting parent or hash is data loss. Sealed batches are not rewritten. That is the right split: the observation stays authoritative, and runtime bookkeeping stays on the existing replay path.
+
+**CAS.** Create-only for a missing key, generation CAS thereafter, generation taken from the latest successful get or put, and identical payload or seal treated as success matches the metadata CAS on `PutMetadataRequest`. A transition-key mismatch is not checkpoint ownership loss. The 256-occurrence bound sits under the 16 MiB value cap.
+
+**Coverage.** Scanning `0..checkpoint.batch_seq` without stopping at the first absence is required, because a fast-mode hole can precede a later sealed record. Resolved rows still in an unsealed record remain edges; the batch is reported unsealed. A larger caller bound is how a known tail is included. Node rows still supply tree edges and hashes (`decode_node_attrs`, attrs written at `experiment.rs:2246–2295`).
+
+**Improvements.** None required for execution. In the fast-mode test, assert the pre-existing WAL gap and the coverage diagnostic directly, rather than only if the fixture happens to show one.

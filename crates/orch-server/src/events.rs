@@ -10,7 +10,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use orch_clients::observatory::{EventEnvelope, EventSink, Payload, PayloadValue};
-use orch_core::types::{FiniteF64, NodeId};
+use orch_core::types::{FiniteF64, NodeId, StateHash};
 
 use crate::metrics::MetricsRegistry;
 
@@ -214,6 +214,37 @@ pub fn node_added_payload(
 }
 
 #[must_use]
+pub fn duplicate_transition_payload(
+    experiment_id: &str,
+    parent: NodeId,
+    matched: Option<NodeId>,
+    hash: StateHash,
+    batch_seq: u64,
+    job_idx: u32,
+) -> Payload {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in hash.as_bytes() {
+        write!(&mut hex, "{byte:02x}").expect("writing to String");
+    }
+    let mut payload = Payload::from([
+        (
+            "experiment_id".to_owned(),
+            PayloadValue::Text(experiment_id.to_owned()),
+        ),
+        ("parent_node_id".to_owned(), node_id_value(parent)),
+        ("state_hash".to_owned(), PayloadValue::Text(hex)),
+        ("batch_seq".to_owned(), PayloadValue::U64(batch_seq)),
+        ("job_idx".to_owned(), PayloadValue::U64(u64::from(job_idx))),
+    ]);
+    if let Some(node) = matched {
+        payload.insert("matched_node_id".to_owned(), node_id_value(node));
+    }
+    payload
+}
+
+#[must_use]
 pub fn node_pruned_payload(parent: NodeId, reason: PruneReason, node: Option<NodeId>) -> Payload {
     let mut payload = Payload::new();
     payload.insert("parent_node_id".to_owned(), node_id_value(parent));
@@ -245,6 +276,46 @@ pub fn stall_detected_payload(expansions_since_improvement: u64, window: u32) ->
     );
     payload.insert("window".to_owned(), PayloadValue::U64(u64::from(window)));
     payload
+}
+
+pub fn loop_stall_payload(
+    experiment: &str,
+    seq: u64,
+    parent: NodeId,
+    states: usize,
+    batches: u8,
+) -> Payload {
+    Payload::from([
+        (
+            "experiment_id".to_owned(),
+            PayloadValue::Text(experiment.to_owned()),
+        ),
+        ("batch_seq".to_owned(), PayloadValue::U64(seq)),
+        ("parent_node_id".to_owned(), node_id_value(parent)),
+        ("scc_states".to_owned(), PayloadValue::U64(states as u64)),
+        (
+            "consecutive_returns".to_owned(),
+            PayloadValue::U64(u64::from(batches)),
+        ),
+    ])
+}
+
+pub fn loop_unavailable_payload(
+    experiment: &str,
+    seq: u64,
+    reason: orch_core::loop_signal::Unavailable,
+) -> Payload {
+    Payload::from([
+        (
+            "experiment_id".to_owned(),
+            PayloadValue::Text(experiment.to_owned()),
+        ),
+        ("batch_seq".to_owned(), PayloadValue::U64(seq)),
+        (
+            "reason".to_owned(),
+            PayloadValue::Text(reason.as_str().to_owned()),
+        ),
+    ])
 }
 
 #[must_use]

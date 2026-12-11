@@ -331,6 +331,7 @@ impl InputLogId {
 pub struct MetadataKey(String);
 
 impl MetadataKey {
+    const TRANSITION_PREFIX: &'static str = "orch/transitions/v1";
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
@@ -344,6 +345,22 @@ impl MetadataKey {
     #[must_use]
     pub fn wal(experiment_id: &str, seq: u64) -> Self {
         Self(format!("orch/wal/{experiment_id}/{seq:020}"))
+    }
+
+    #[must_use]
+    pub fn transition_batch(experiment_id: &str, batch_seq: u64) -> Self {
+        Self(format!(
+            "{}/{experiment_id}/{batch_seq:020}",
+            Self::TRANSITION_PREFIX
+        ))
+    }
+
+    #[must_use]
+    pub fn transition_format(experiment_id: &str) -> Self {
+        Self(format!(
+            "{}/{experiment_id}/format",
+            Self::TRANSITION_PREFIX
+        ))
     }
 
     #[must_use]
