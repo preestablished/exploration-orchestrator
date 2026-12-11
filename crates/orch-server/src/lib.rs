@@ -13,6 +13,10 @@ mod transition_log;
 #[cfg(test)]
 extern crate self as orch_server;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 use orch_clients::{
     input_synth::ProposeBurstsRequest, snapshot_store::SnapshotStoreClient, ClientResult,
 };

@@ -1,21 +1,18 @@
 use super::*;
 
-#[path = "../../tests/support/mod.rs"]
-mod support;
-
 use orch_clients::snapshot_store::{
     DeleteMetadataRequest, GetNodeRequest, MetadataExpectation, PutMetadataRequest,
     SnapshotStoreClient,
 };
 use orch_fakes::{grid::GridWorld, snapshot_store::InMemorySnapshotStore};
 
+use crate::test_support::{config_hash, runner_config, sources, FakeWorld, EXPERIMENT_ID};
 use crate::{
     experiment::ExperimentRunner,
     transition_log::{
         DuplicateObservation, TransitionBatchV1, TransitionFormatV1, TRANSITION_FORMAT_VERSION,
     },
 };
-use support::{config_hash, runner_config, sources, FakeWorld, EXPERIMENT_ID};
 
 fn put(store: &mut InMemorySnapshotStore, key: MetadataKey, value: Vec<u8>) {
     store

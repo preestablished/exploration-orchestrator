@@ -3,14 +3,14 @@ use super::*;
 #[allow(dead_code)]
 #[path = "../../tests/support/loop_fixture.rs"]
 mod loop_fixture;
-#[path = "../../tests/support/mod.rs"]
-mod support;
 
+use crate::test_support::{
+    config_hash, runner_config, sources, FakeWorld, SharedSink, EXPERIMENT_ID,
+};
 use loop_fixture::{ScriptedScorer, Verdict};
 use orch_clients::observatory::PayloadValue;
 use orch_fakes::grid::GridWorld;
 use orch_sched::ports::SyncAdapter;
-use support::{config_hash, runner_config, sources, FakeWorld, SharedSink, EXPERIMENT_ID};
 
 #[tokio::test(start_paused = true)]
 async fn transition_log_fast_reordering_reclassifies_a_sealed_regression_on_replay() {
