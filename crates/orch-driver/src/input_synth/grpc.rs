@@ -1043,7 +1043,7 @@ fn decode_fixed_hex<const N: usize>(
     }
 
     let mut bytes = [0u8; N];
-    for (index, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = hex_nibble(chunk[0]).ok_or_else(|| {
             ClientError::new(kind, format!("{field} contains invalid hex character"))
         })?;
