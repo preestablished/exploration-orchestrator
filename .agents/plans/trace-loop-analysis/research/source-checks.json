@@ -1,0 +1,57 @@
+[
+  {
+    "repository": "exploration-orchestrator",
+    "path": "crates/orch-server/src/loop_analysis.rs",
+    "sha256": "d9fe79f72fb66f042f7b40518138c3d58ac0e175bab9cf1803a3ea58ae92a195"
+  },
+  {
+    "repository": "exploration-orchestrator",
+    "path": "crates/orch-server/src/transition_log.rs",
+    "sha256": "e2131a1e19334f5c9677241fa298fb480fa81035a8bce89041e1f254123a3ffc"
+  },
+  {
+    "repository": "exploration-orchestrator",
+    "path": "crates/orch-simstate/src/journal.rs",
+    "sha256": "f0ebb638d8200c476deacfde9ea633879183a7a49b49376aeb2f2e6fa9529c5c"
+  },
+  {
+    "repository": "exploration-orchestrator",
+    "path": "crates/orch-simstate/src/world.rs",
+    "sha256": "060efbc3773396f0ee215a77cc17fe8584462df5ff6ff0e39dcee632a958073a"
+  },
+  {
+    "repository": "exploration-orchestrator",
+    "path": "crates/orch-core/src/types.rs",
+    "sha256": "ff434b8d27d5e083402564fab5dccfb70770c9e3cf6c9a8351a4c835df92b012"
+  },
+  {
+    "repository": "reference-workload",
+    "path": "crates/refwork-verify/src/main.rs",
+    "sha256": "e25e93bb12272ade575533ffa39ff9db512a872b43c3d8e5ad9d2413c0fc0f10"
+  },
+  {
+    "repository": "reference-workload",
+    "path": "crates/refwork-verify/src/double_run.rs",
+    "sha256": "dc001793734f6cebc46c3741a1d6ec0ffe763ef3061542c0e4d4603ff2a060e7"
+  },
+  {
+    "repository": "reference-workload",
+    "path": "crates/refwork-harness/src/agent.rs",
+    "sha256": "a3279b623f7ced0c0098840c0098ce42d321d0f72f2a140ae96a7e72c171783a"
+  },
+  {
+    "repository": "reference-workload",
+    "path": "crates/refwork-harness/src/regions.rs",
+    "sha256": "5661afe6e520ae6feab854dc4ce7df223e3a91f8cce20cae9dd7e3e98030ce09"
+  },
+  {
+    "repository": "reference-workload",
+    "path": "crates/refwork-featuremap/src/lib.rs",
+    "sha256": "fe611be49cee296ec7831391e526911b3a2a88f1d32c06a8ac56f3a00c552ad3"
+  },
+  {
+    "repository": "guest-sdk",
+    "path": "crates/detguest-host/src/manifest.rs",
+    "sha256": "c3a00bc97bdf8847d7088e0b62816412cd6ee93ae32c1fef2389a2d5d2711d8b"
+  }
+]

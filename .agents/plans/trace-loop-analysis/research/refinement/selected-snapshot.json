@@ -1,0 +1,8 @@
+{
+  "00-overview.md": "0a3f600b1691cf8ccfc37a8d25aa204ca4c7681ba157c32bba93782bc5449f6e",
+  "01-contracts-and-canonical-hash.md": "937d1783da37d58c4bae2ccba237375c2512566e47988b30ad42250c4ae0ad3c",
+  "02-reference-workload-pr.md": "c3642c736dfd5c1617150d276ac739b4e60aeb2a256d176b118729ef40cf3ab6",
+  "03-orchestrator-schema-and-store.md": "f16ed5d40d57adb728285473d535d98ffb979d0f9c696493df5ef6a6a91cea3a",
+  "04-orchestrator-cli-and-traces.md": "9605e2e75865d3225e28f4b2bf819d602dd40baf9fe88312bd1595e6a8e1c08b",
+  "05-execution-handoff.md": "f11d81172550189ba7276fea1542fcaa329a65bf9070d4afd83f8d36ded8322c"
+}

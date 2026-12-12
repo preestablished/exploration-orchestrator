@@ -1,0 +1,1097 @@
+[
+  {
+    "type": "system",
+    "subtype": "init",
+    "cwd": "<disposable-workspace>",
+    "session_id": "<redacted>",
+    "tools": [],
+    "mcp_servers": [],
+    "model": "claude-opus-5-5",
+    "permissionMode": "default",
+    "slash_commands": [
+      "deep-research",
+      "design",
+      "design-sync",
+      "dataviz",
+      "update-config",
+      "verify",
+      "debug",
+      "code-review",
+      "simplify",
+      "batch",
+      "fewer-permission-prompts",
+      "doctor",
+      "claude-approvals",
+      "loop",
+      "schedule",
+      "claude-api",
+      "workflow-authoring",
+      "run",
+      "run-skill-generator",
+      "plugin-authoring",
+      "advisor",
+      "agents",
+      "auto-mode-setup",
+      "autocompact",
+      "clear",
+      "color",
+      "compact",
+      "config",
+      "output-style",
+      "context",
+      "effort",
+      "fast",
+      "focus",
+      "heapdump",
+      "init",
+      "mcp",
+      "import",
+      "model",
+      "__remote-workflow",
+      "workflow-launch-exec",
+      "reload-plugins",
+      "reload-skills",
+      "rename",
+      "ultrareview",
+      "security-review",
+      "usage-credits",
+      "extra-usage",
+      "usage",
+      "insights",
+      "recap",
+      "skill-doctor",
+      "goal",
+      "design-consent",
+      "design-revoke",
+      "list-agents",
+      "team-onboarding"
+    ],
+    "terminal_slash_commands": [
+      "doctor",
+      "color",
+      "focus",
+      "reload-plugins"
+    ],
+    "apiKeySource": "none",
+    "claude_code_version": "2.1.337",
+    "output_style": "default",
+    "agents": [
+      "claude",
+      "Explore",
+      "general-purpose",
+      "Plan",
+      "web-fetch"
+    ],
+    "skills": [
+      "deep-research",
+      "design",
+      "design-sync",
+      "dataviz",
+      "update-config",
+      "verify",
+      "debug",
+      "code-review",
+      "simplify",
+      "batch",
+      "fewer-permission-prompts",
+      "doctor",
+      "claude-approvals",
+      "loop",
+      "schedule",
+      "claude-api",
+      "workflow-authoring",
+      "run",
+      "run-skill-generator",
+      "plugin-authoring"
+    ],
+    "plugins": [
+      {
+        "name": "rust-analyzer-lsp",
+        "path": "<home>/.claude/plugins/cache/claude-plugins-official/rust-analyzer-lsp/1.0.0",
+        "source": "rust-analyzer-lsp@claude-plugins-official",
+        "version": "1.0.0"
+      },
+      {
+        "name": "cc-plugin-agents-md",
+        "path": "builtin",
+        "source": "cc-plugin-agents-md@builtin"
+      },
+      {
+        "name": "cc-plugin-telemetry",
+        "path": "builtin",
+        "source": "cc-plugin-telemetry@builtin"
+      },
+      {
+        "name": "cc-plugin-privacy",
+        "path": "builtin",
+        "source": "cc-plugin-privacy@builtin"
+      },
+      {
+        "name": "cc-plugin-plugin-authoring",
+        "path": "builtin",
+        "source": "cc-plugin-plugin-authoring@builtin"
+      },
+      {
+        "name": "cc-plugin-verbs",
+        "path": "builtin",
+        "source": "cc-plugin-verbs@builtin"
+      }
+    ],
+    "capabilities": [
+      "interrupt_receipt_v1",
+      "interrupt_cancel_queued_v1",
+      "interrupt_send_now_v1",
+      "interrupt_requeue_taken_v1",
+      "msg_lifecycle_v1",
+      "request_marker_lists_v1",
+      "ask_user_question_unanswered_v1",
+      "sdk_mcp_tools_list_changed",
+      "sdk_mcp_manifests",
+      "mcp_read_resource_v1",
+      "mcp_tool_ui_meta_v1",
+      "ui_surface_v1",
+      "mcp_call_result_not_for_model_v1",
+      "mcp_call_soft_error_result_v1",
+      "mcp_call_check_permissions_v1",
+      "voice_call_talk_line_v1",
+      "withdrawn_files_note_v2",
+      "withdrawn_tools_v1",
+      "file_attachments_keep_existing_v1",
+      "ui_pane_widget_v1",
+      "reload_plugins_refuse_if_busy_v1",
+      "get_usage_detached_v1",
+      "comment_images_v1"
+    ],
+    "analytics_disabled": false,
+    "product_feedback_disabled": false,
+    "served_by_anthropic": true,
+    "uuid": "<redacted>",
+    "sandbox_enabled": false,
+    "original_cwd": "<disposable-workspace>",
+    "additional_directories": [],
+    "messaging_socket_path": "/run/user/1000/cc-socks/836559.sock",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "per_turn_effort_active": true,
+    "ultrathink_available": false,
+    "ultrathink_typed_raises": false,
+    "view_mode": "default"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 50,
+    "estimated_tokens_delta": 50,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 200,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 350,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 500,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 650,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 750,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 900,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1000,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1150,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1250,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1350,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1500,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1650,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1750,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 1900,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2050,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2150,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2300,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2400,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2500,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2650,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2750,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 2900,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 3050,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 3150,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 3300,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 3450,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 3600,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 3700,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 3850,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4000,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4100,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4250,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4400,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4550,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4700,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4800,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 4850,
+    "estimated_tokens_delta": 50,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5000,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5200,
+    "estimated_tokens_delta": 200,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5300,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5400,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5550,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5650,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5800,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 5950,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 6050,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 6200,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 6350,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 6500,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 6550,
+    "estimated_tokens_delta": 50,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 6650,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 6850,
+    "estimated_tokens_delta": 200,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7000,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7150,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7300,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7400,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7500,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7650,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7750,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 7900,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 8050,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 8250,
+    "estimated_tokens_delta": 200,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 8350,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 8500,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 8600,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 8750,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 8850,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9000,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9150,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9250,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9400,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9550,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9650,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9750,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 9950,
+    "estimated_tokens_delta": 200,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 10050,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 10200,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 10300,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 10450,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 10550,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 10700,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 10800,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 11000,
+    "estimated_tokens_delta": 200,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 11100,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 11200,
+    "estimated_tokens_delta": 100,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 11350,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 11500,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "system",
+    "subtype": "thinking_tokens",
+    "estimated_tokens": 11650,
+    "estimated_tokens_delta": 150,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>"
+  },
+  {
+    "type": "assistant",
+    "message": {
+      "model": "claude-opus-5-5",
+      "id": "msg_011ChxH4EoRq1y19m3p2XWyE",
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "",
+          "signature": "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"
+        }
+      ],
+      "container": null,
+      "stop_reason": null,
+      "stop_sequence": null,
+      "stop_details": null,
+      "usage": {
+        "input_tokens": 2,
+        "cache_creation_input_tokens": 38631,
+        "cache_read_input_tokens": 1711,
+        "cache_creation": {
+          "ephemeral_5m_input_tokens": 0,
+          "ephemeral_1h_input_tokens": 38631
+        },
+        "output_tokens": 2,
+        "service_tier": "standard",
+        "inference_geo": "global",
+        "speed": "standard"
+      },
+      "input_transformations": [],
+      "diagnostics": null,
+      "context_management": null
+    },
+    "parent_tool_use_id": null,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>",
+    "timestamp": "2026-12-12T18:09:26.051Z",
+    "request_id": "<redacted>",
+    "thinking_duration_ms": 111004,
+    "thinking_display": "updates"
+  },
+  {
+    "type": "assistant",
+    "message": {
+      "model": "claude-opus-5-5",
+      "id": "msg_011ChxH4EoRq1y19m3p2XWyE",
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "# Review: PR B (graph schema, shared scan, import-trace, coverage, reports, CLI)\n\n## Requirement → plan mapping\n\n| Explicit requirement (focus) | Plan location | Acceptance |\n| --- | --- | --- |\n| Versioned schema: nodes (id, parent, depth, canonical hash, snapshot ref, DHILOG ref, attrs) | 03 \"Version 1 document\", Node row | B1 golden, B2 |\n| Edges: tree and duplicate back-edge, action/choice label, batch/job keys | 03 Tree/Duplicate edge and Label rows; tree/duplicate provenance join | B1 \"labels and available batch/job keys survive\" |\n| Optional selection-log records | 03 Selection record (null = unavailable) | B2 validation |\n| Deterministic ordering, byte-identical export across two runs | 03 \"Deterministic serialization\" | B1 two exports and golden |\n| export→import→analyze identical LoopReport on corridor fixture | 03 B1 | full `LoopReport` equality |\n| Unknown schema version rejected | 03 defensive validation | B2 |\n| Golden fixture and schema doc checked in | 03 fixtures/graph-v1, docs/exploration-graph-schema.md | B1 |\n| No workload-specific fields | 03 Attrs allowlist, generic attrs | doc and golden review |\n| `orch-graph export` reads a quiesced store like `load_graph` | 03 shared `scan_store`; 04 `reload_readonly` | B1, CLI inventory test |\n| `orch-graph analyze <graph.json> [--out]` emitting the LoopReport JSON | 04 Report JSON | B3, B4 |\n| `import-trace --rows --out [--hash …] [--collapse-runs]`, one node per visit, parent = previous visit, frame ranges as attrs | 04 import-trace | B3 matrix, B4 |\n| Coverage marks the scan complete | 04 trace coverage, `scan_complete` | B3, B4 |\n| Trivial end-of-trace terminal qualified, attractors not overstated | 04 interpretation, `observed_trace_boundary` | B3 rows A, A,A,B,B,A, A,B,A,C |\n| Two PRs, EO CI-equivalent commands | 05 | full EO matrix |\n\nAll explicit focus requirements have a plan location and a gate. The findings below are corrections inside the selected design. No other architecture is needed.\n\n## Findings\n\n### 1. Improvement: validator invariants are asserted, not derived from what `load_graph` actually guarantees\n\n- **Location:** 03 \"Deterministic serialization and defensive validation\". These rules are stated there: one root at ID 0/depth 0, \"checked depth increment\", \"unmatched implies saw_unresolved\", \"tree edge/parent equivalence\".\n- **Evidence/gap:** `GraphNode` has no depth. Depth comes from `NodeMeta.depth` (`snapshot_store.rs:54`). The shown `validate_tree` excerpt (`loop_analysis.rs:288-332`) does not show that depth is checked as parent+1. The excerpt also does not show that root is ID 0. No source shown proves that `DuplicateObservation{matched: None}` always has `saw_unresolved: true`. `analyze` computes `currently_unresolved = len - resolved` and `ever_unresolved` from the flag independently (`loop_analysis.rs:438-441`), so the store does not need that invariant to produce a report.\n- **Failure mode:** The file validator could be stricter than the store. A legitimate store (for example one with nonstandard depth accounting, or a legacy unresolved flag) would then export a document that its own `parse → validate` rejects. B1 would catch this only if the corridor fixture happens to exercise the case.\n- **Correction:** For store-sourced documents, limit validation rules to invariants that `scan_store`/`validate_tree`/`decode_batch` already enforce, or add those checks to `scan_store` so that `load_graph` and export fail identically. Document each rule's source in the schema doc. Make \"depth = parent.depth + 1\" mandatory only after confirming `validate_tree` or the runner guarantees it; otherwise validate depth only as checked u64 and leave it uninterpreted. Also include these cheap, provable checks:\n  - tree edge `state_hash` equals the target node's hash;\n  - for store sources, `sealed_batch_count + |unsealed| + |missing| == end_batch_exclusive`;\n  - no duplicate edge's `batch_seq` appears in `missing_batches`.\n\n### 2. Improvement: B1 compares only `analyze` outputs, which can hide lost or misattributed observation fields\n\n- **Location:** 03 Gate B1, \"`analyze(load_graph(store)) == analyze(parse(export_graph(store)).to_graph_input())`\".\n- **Evidence/gap:** `analyze` collapses node IDs into hash vertices. For resolved observations it keeps only the smallest evidence per vertex arc (`loop_analysis.rs:355-359`). A conversion bug could rewrite a resolved duplicate's `from` to another node with the same hash, or reorder or merge equal-arc observations, and the `LoopReport` would still be equal.\n- **Failure mode:** The round trip passes while the exported document misstates which node produced a duplicate. That is the exact provenance d6ap asks the DAG to carry.\n- **Correction:** Also assert `load_graph(store) == parse(export_graph(store)).to_graph_input()`. `GraphInput` derives `PartialEq`, and both sides produce nodes in ID order and observations in `(seq, job)` order. Keep the `LoopReport` equality as well. This is a one-line addition to the same test.\n\n### 3. Improvement: for traces, the terminal/attractor classification is structurally fixed; the plan should say so and assert it\n\n- **Location:** 04 \"Report JSON and finite-trace interpretation\"; B3 matrix; B4 python checks.\n- **Evidence/gap:** Every visited hash can reach the final visit by following the recorded walk forward. So the final hash's SCC can have no outgoing arc. It is the only terminal SCC of any nonempty trace, and every other SCC is non-terminal. The plan's rule \"observed_trace_boundary=true only when member hashes contain the final visit's hash\" therefore tags exactly the terminal components, but the plan never states this. `coverage_incomplete` is false for traces because `unknown_tail=false` (`loop_analysis.rs:401-403`). A naive consumer of `attractor_candidates` sees at most one \"complete-coverage\" candidate, which is always the recording's end.\n- **Failure mode:** Readers or the offline report treat the end-of-trace candidate as loop evidence. They also miss that non-terminal `cyclic_sccs` are the meaningful loop signal for traces. That is the overstated-attractor outcome the user asked to prevent.\n- **Correction:**\n  - State in `docs/loop-detection.md`/schema doc: \"For a nonempty trace, exactly one terminal SCC exists and it contains the final visit; trace attractor candidates only describe where the recording stopped. Use `cyclic_sccs` for recorded loops.\"\n  - Add a trace-graph report invariant test (B3) asserting exactly one terminal SCC containing the final hash, all candidates tagged, and the empty trace having none.\n  - Add the same assertion to the B4 python block, which then holds for arbitrary real rows.\n\n### 4. Improvement: the store accessor and torn-tail behavior for `orch-graph export` are unverified or ambiguous\n\n- **Location:** 04 \"CLI and concrete store source\". The plan cites \"its public `store.inner()` … No async store adapter is required\" and \"Detect malformed or replay-divergent journals and fail … including a torn tail\".\n- **Evidence/gap:**\n  - `world.rs:389-394` shows `store: Persistent<InMemorySnapshotStore>`. The only usage shown (`loop-detection.md:79-81`) is `world.store.service()` then `.lock().await`, which is an async mutex. No `inner()` accessor appears in the evidence or the supplement.\n  - `reload_readonly` exists for crash-recovery comparators (`world.rs:452-459`). It plausibly tolerates a torn tail as a normal crash artifact. The plan both tests a torn tail and says export should \"fail\", without saying which outcome is expected.\n- **Failure mode:** If `inner()` is absent, the \"no async adapter\" claim fails and the bin needs a runtime. A torn-tail export test may assert failure against a reload that by design recovers. Fixing that would push edits into orch-simstate, outside the plan's change surface.\n- **Correction:**\n  - Add a verify-first step. Use a public synchronous accessor if one exists. Otherwise use a current-thread tokio runtime in the bin to `lock()` the service, which adds no new dependency if tokio is already workspace-wide.\n  - Define the torn-tail expectation as \"export behaves exactly as `reload_readonly` recovers (succeeds on its recovered prefix or fails with its error) and never mutates the directory\".\n  - Keep the byte-inventory non-mutation assertion, and do not require orch-simstate changes.\n\n### 5. Improvement: duplicate-edge labels are probably always null in store exports; the B1 label claim should match that\n\n- **Location:** 03 Label/edge provenance paragraph (\"For duplicate labels use the same job slot's decision burst when present\"); B1 \"Prove … labels … survive export\".\n- **Evidence/gap:** `SlotDecision` carries a non-optional `commit: ChildCommit` (`transition_log.rs:47-55`). `SealedSlot::Resolved{node, hash}` and `Unresolved` carry no burst (`transition_log.rs:58-63`). No source shown records the burst for a duplicate slot unless a duplicate can also hold a `SlotDecision`.\n- **Failure mode:** The label check for duplicates becomes vacuous, or the implementer is tempted to infer a burst to satisfy \"labels survive\". The plan forbids that inference elsewhere.\n- **Correction:** Verify whether any duplicate slot can carry a `SlotDecision`.\n  - If none can, document \"store duplicate-edge labels are null in v1 (no durable source)\".\n  - Restrict B1's label assertion to tree edges (from `created_by_burst` and the decision/retained-slot join), with an explicit null assertion for duplicates.\n  - Also confirm that `ProvenancedBurst` exposes the `BurstId` used for the \"burst\" label value and for the disagreement check. Neither is shown.\n\n### 6. Improvement: `scan_store` retains decoded batches whole; keep a compact provenance index instead\n\n- **Location:** 03 \"Extract a private `scan_store` … that retains original NodeMeta rows, decoded batches and ScanCoverage\".\n- **Evidence/gap:** `load_graph` currently processes each batch and keeps only `GraphObservation`s (`loop_analysis.rs:235-280`). Batches can be up to 16 MiB each (`transition_log.rs:25`). Export needs only, per job slot, a `node_id → (batch_seq, job_idx, burst)` origin map and per-duplicate burst presence.\n- **Failure mode:** Peak memory for both `load_graph` and export grows with total batch bytes. This regresses the existing loader on large stores through a refactor meant only to share facts.\n- **Correction:** Have `scan_store` fold each decoded batch into the existing observation vector plus a compact `BTreeMap<NodeId, TreeOrigin>`, rejecting conflicting origins at fold time, then drop the batch. The `load_graph` signature, errors and bounds are unchanged.\n\n### 7. Improvement: the store-export golden may be flaky across runs or architectures; separate the schema golden from store determinism\n\n- **Location:** 03 B1 (\"compare bytes and the committed synthetic graph golden\"), produced from \"the real runner with ScriptedScorer\".\n- **Evidence/gap:** The golden is compared against a fresh runner execution on each test run, on both x86_64 and aarch64 (05 matrix). Nothing in the plan establishes that the async runner's batch composition, node ID assignment and content-addressed snapshot refs are byte-stable across scheduling and architectures. The existing tests assert semantic facts, not bytes.\n- **Failure mode:** An intermittent or architecture-specific CI failure in PR B, unrelated to schema correctness.\n- **Correction:**\n  - Commit a hand-built synthetic `graph-v1` golden, and test that it parses, analyzes to a committed report golden and reserializes byte-identically.\n  - For store export, keep the two-export byte comparison over one quiesced store, plus semantic assertions.\n  - Compare a store-export golden only if the fixture is shown to be deterministic. Record that as a precondition in the test.\n\n## Summary\n\nNo blocking findings for the PR B focus. Every explicit requirement has a location and a gate. The seven improvements are local corrections that tighten correctness evidence or remove unverified assumptions:\n\n1. validator rules derived from the scanner;\n2. `GraphInput` equality in B1;\n3. the structural trace-terminal fact and its assertion;\n4. verified store accessor and defined torn-tail behavior;\n5. honest duplicate labels;\n6. bounded scan memory;\n7. a deterministic golden.\n\nNone changes the selected DTO, shared-scan or CLI architecture."
+        }
+      ],
+      "container": null,
+      "stop_reason": null,
+      "stop_sequence": null,
+      "stop_details": null,
+      "usage": {
+        "input_tokens": 2,
+        "cache_creation_input_tokens": 38631,
+        "cache_read_input_tokens": 1711,
+        "cache_creation": {
+          "ephemeral_5m_input_tokens": 0,
+          "ephemeral_1h_input_tokens": 38631
+        },
+        "output_tokens": 2,
+        "service_tier": "standard",
+        "inference_geo": "global",
+        "speed": "standard"
+      },
+      "input_transformations": [],
+      "diagnostics": null,
+      "context_management": null
+    },
+    "parent_tool_use_id": null,
+    "session_id": "<redacted>",
+    "uuid": "<redacted>",
+    "timestamp": "2026-12-12T18:10:06.466Z",
+    "request_id": "<redacted>"
+  },
+  {
+    "type": "rate_limit_event",
+    "rate_limit_info": {
+      "status": "allowed",
+      "resetsAt": 1797264000,
+      "rateLimitType": "seven_day",
+      "overageStatus": "rejected",
+      "overageDisabledReason": "org_level_disabled",
+      "isUsingOverage": false,
+      "unifiedWindows": {
+        "seven_day": {
+          "utilization": 0.33,
+          "resetsAt": 1797264000,
+          "status": "allowed"
+        }
+      }
+    },
+    "uuid": "<redacted>",
+    "session_id": "<redacted>"
+  },
+  {
+    "duration_api_ms": 152169,
+    "stop_reason": "end_turn",
+    "session_id": "<redacted>",
+    "total_cost_usd": 0.6347982000000001,
+    "usage": {
+      "input_tokens": 2,
+      "cache_creation_input_tokens": 38631,
+      "cache_read_input_tokens": 1711,
+      "output_tokens": 16270,
+      "output_tokens_details": {
+        "thinking_tokens": 11654
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 38631,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 16270,
+          "cache_read_input_tokens": 1711,
+          "cache_creation_input_tokens": 38631,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 38631
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 2,
+        "outputTokens": 16270,
+        "cacheReadInputTokens": 1711,
+        "cacheCreationInputTokens": 38631,
+        "webSearchRequests": 0,
+        "costUSD": 0.6347982000000001,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 11654,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 38631,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 1,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "# Review: PR B (graph schema, shared scan, import-trace, coverage, reports, CLI)\n\n## Requirement → plan mapping\n\n| Explicit requirement (focus) | Plan location | Acceptance |\n| --- | --- | --- |\n| Versioned schema: nodes (id, parent, depth, canonical hash, snapshot ref, DHILOG ref, attrs) | 03 \"Version 1 document\", Node row | B1 golden, B2 |\n| Edges: tree and duplicate back-edge, action/choice label, batch/job keys | 03 Tree/Duplicate edge and Label rows; tree/duplicate provenance join | B1 \"labels and available batch/job keys survive\" |\n| Optional selection-log records | 03 Selection record (null = unavailable) | B2 validation |\n| Deterministic ordering, byte-identical export across two runs | 03 \"Deterministic serialization\" | B1 two exports and golden |\n| export→import→analyze identical LoopReport on corridor fixture | 03 B1 | full `LoopReport` equality |\n| Unknown schema version rejected | 03 defensive validation | B2 |\n| Golden fixture and schema doc checked in | 03 fixtures/graph-v1, docs/exploration-graph-schema.md | B1 |\n| No workload-specific fields | 03 Attrs allowlist, generic attrs | doc and golden review |\n| `orch-graph export` reads a quiesced store like `load_graph` | 03 shared `scan_store`; 04 `reload_readonly` | B1, CLI inventory test |\n| `orch-graph analyze <graph.json> [--out]` emitting the LoopReport JSON | 04 Report JSON | B3, B4 |\n| `import-trace --rows --out [--hash …] [--collapse-runs]`, one node per visit, parent = previous visit, frame ranges as attrs | 04 import-trace | B3 matrix, B4 |\n| Coverage marks the scan complete | 04 trace coverage, `scan_complete` | B3, B4 |\n| Trivial end-of-trace terminal qualified, attractors not overstated | 04 interpretation, `observed_trace_boundary` | B3 rows A, A,A,B,B,A, A,B,A,C |\n| Two PRs, EO CI-equivalent commands | 05 | full EO matrix |\n\nAll explicit focus requirements have a plan location and a gate. The findings below are corrections inside the selected design. No other architecture is needed.\n\n## Findings\n\n### 1. Improvement: validator invariants are asserted, not derived from what `load_graph` actually guarantees\n\n- **Location:** 03 \"Deterministic serialization and defensive validation\". These rules are stated there: one root at ID 0/depth 0, \"checked depth increment\", \"unmatched implies saw_unresolved\", \"tree edge/parent equivalence\".\n- **Evidence/gap:** `GraphNode` has no depth. Depth comes from `NodeMeta.depth` (`snapshot_store.rs:54`). The shown `validate_tree` excerpt (`loop_analysis.rs:288-332`) does not show that depth is checked as parent+1. The excerpt also does not show that root is ID 0. No source shown proves that `DuplicateObservation{matched: None}` always has `saw_unresolved: true`. `analyze` computes `currently_unresolved = len - resolved` and `ever_unresolved` from the flag independently (`loop_analysis.rs:438-441`), so the store does not need that invariant to produce a report.\n- **Failure mode:** The file validator could be stricter than the store. A legitimate store (for example one with nonstandard depth accounting, or a legacy unresolved flag) would then export a document that its own `parse → validate` rejects. B1 would catch this only if the corridor fixture happens to exercise the case.\n- **Correction:** For store-sourced documents, limit validation rules to invariants that `scan_store`/`validate_tree`/`decode_batch` already enforce, or add those checks to `scan_store` so that `load_graph` and export fail identically. Document each rule's source in the schema doc. Make \"depth = parent.depth + 1\" mandatory only after confirming `validate_tree` or the runner guarantees it; otherwise validate depth only as checked u64 and leave it uninterpreted. Also include these cheap, provable checks:\n  - tree edge `state_hash` equals the target node's hash;\n  - for store sources, `sealed_batch_count + |unsealed| + |missing| == end_batch_exclusive`;\n  - no duplicate edge's `batch_seq` appears in `missing_batches`.\n\n### 2. Improvement: B1 compares only `analyze` outputs, which can hide lost or misattributed observation fields\n\n- **Location:** 03 Gate B1, \"`analyze(load_graph(store)) == analyze(parse(export_graph(store)).to_graph_input())`\".\n- **Evidence/gap:** `analyze` collapses node IDs into hash vertices. For resolved observations it keeps only the smallest evidence per vertex arc (`loop_analysis.rs:355-359`). A conversion bug could rewrite a resolved duplicate's `from` to another node with the same hash, or reorder or merge equal-arc observations, and the `LoopReport` would still be equal.\n- **Failure mode:** The round trip passes while the exported document misstates which node produced a duplicate. That is the exact provenance d6ap asks the DAG to carry.\n- **Correction:** Also assert `load_graph(store) == parse(export_graph(store)).to_graph_input()`. `GraphInput` derives `PartialEq`, and both sides produce nodes in ID order and observations in `(seq, job)` order. Keep the `LoopReport` equality as well. This is a one-line addition to the same test.\n\n### 3. Improvement: for traces, the terminal/attractor classification is structurally fixed; the plan should say so and assert it\n\n- **Location:** 04 \"Report JSON and finite-trace interpretation\"; B3 matrix; B4 python checks.\n- **Evidence/gap:** Every visited hash can reach the final visit by following the recorded walk forward. So the final hash's SCC can have no outgoing arc. It is the only terminal SCC of any nonempty trace, and every other SCC is non-terminal. The plan's rule \"observed_trace_boundary=true only when member hashes contain the final visit's hash\" therefore tags exactly the terminal components, but the plan never states this. `coverage_incomplete` is false for traces because `unknown_tail=false` (`loop_analysis.rs:401-403`). A naive consumer of `attractor_candidates` sees at most one \"complete-coverage\" candidate, which is always the recording's end.\n- **Failure mode:** Readers or the offline report treat the end-of-trace candidate as loop evidence. They also miss that non-terminal `cyclic_sccs` are the meaningful loop signal for traces. That is the overstated-attractor outcome the user asked to prevent.\n- **Correction:**\n  - State in `docs/loop-detection.md`/schema doc: \"For a nonempty trace, exactly one terminal SCC exists and it contains the final visit; trace attractor candidates only describe where the recording stopped. Use `cyclic_sccs` for recorded loops.\"\n  - Add a trace-graph report invariant test (B3) asserting exactly one terminal SCC containing the final hash, all candidates tagged, and the empty trace having none.\n  - Add the same assertion to the B4 python block, which then holds for arbitrary real rows.\n\n### 4. Improvement: the store accessor and torn-tail behavior for `orch-graph export` are unverified or ambiguous\n\n- **Location:** 04 \"CLI and concrete store source\". The plan cites \"its public `store.inner()` … No async store adapter is required\" and \"Detect malformed or replay-divergent journals and fail … including a torn tail\".\n- **Evidence/gap:**\n  - `world.rs:389-394` shows `store: Persistent<InMemorySnapshotStore>`. The only usage shown (`loop-detection.md:79-81`) is `world.store.service()` then `.lock().await`, which is an async mutex. No `inner()` accessor appears in the evidence or the supplement.\n  - `reload_readonly` exists for crash-recovery comparators (`world.rs:452-459`). It plausibly tolerates a torn tail as a normal crash artifact. The plan both tests a torn tail and says export should \"fail\", without saying which outcome is expected.\n- **Failure mode:** If `inner()` is absent, the \"no async adapter\" claim fails and the bin needs a runtime. A torn-tail export test may assert failure against a reload that by design recovers. Fixing that would push edits into orch-simstate, outside the plan's change surface.\n- **Correction:**\n  - Add a verify-first step. Use a public synchronous accessor if one exists. Otherwise use a current-thread tokio runtime in the bin to `lock()` the service, which adds no new dependency if tokio is already workspace-wide.\n  - Define the torn-tail expectation as \"export behaves exactly as `reload_readonly` recovers (succeeds on its recovered prefix or fails with its error) and never mutates the directory\".\n  - Keep the byte-inventory non-mutation assertion, and do not require orch-simstate changes.\n\n### 5. Improvement: duplicate-edge labels are probably always null in store exports; the B1 label claim should match that\n\n- **Location:** 03 Label/edge provenance paragraph (\"For duplicate labels use the same job slot's decision burst when present\"); B1 \"Prove … labels … survive export\".\n- **Evidence/gap:** `SlotDecision` carries a non-optional `commit: ChildCommit` (`transition_log.rs:47-55`). `SealedSlot::Resolved{node, hash}` and `Unresolved` carry no burst (`transition_log.rs:58-63`). No source shown records the burst for a duplicate slot unless a duplicate can also hold a `SlotDecision`.\n- **Failure mode:** The label check for duplicates becomes vacuous, or the implementer is tempted to infer a burst to satisfy \"labels survive\". The plan forbids that inference elsewhere.\n- **Correction:** Verify whether any duplicate slot can carry a `SlotDecision`.\n  - If none can, document \"store duplicate-edge labels are null in v1 (no durable source)\".\n  - Restrict B1's label assertion to tree edges (from `created_by_burst` and the decision/retained-slot join), with an explicit null assertion for duplicates.\n  - Also confirm that `ProvenancedBurst` exposes the `BurstId` used for the \"burst\" label value and for the disagreement check. Neither is shown.\n\n### 6. Improvement: `scan_store` retains decoded batches whole; keep a compact provenance index instead\n\n- **Location:** 03 \"Extract a private `scan_store` … that retains original NodeMeta rows, decoded batches and ScanCoverage\".\n- **Evidence/gap:** `load_graph` currently processes each batch and keeps only `GraphObservation`s (`loop_analysis.rs:235-280`). Batches can be up to 16 MiB each (`transition_log.rs:25`). Export needs only, per job slot, a `node_id → (batch_seq, job_idx, burst)` origin map and per-duplicate burst presence.\n- **Failure mode:** Peak memory for both `load_graph` and export grows with total batch bytes. This regresses the existing loader on large stores through a refactor meant only to share facts.\n- **Correction:** Have `scan_store` fold each decoded batch into the existing observation vector plus a compact `BTreeMap<NodeId, TreeOrigin>`, rejecting conflicting origins at fold time, then drop the batch. The `load_graph` signature, errors and bounds are unchanged.\n\n### 7. Improvement: the store-export golden may be flaky across runs or architectures; separate the schema golden from store determinism\n\n- **Location:** 03 B1 (\"compare bytes and the committed synthetic graph golden\"), produced from \"the real runner with ScriptedScorer\".\n- **Evidence/gap:** The golden is compared against a fresh runner execution on each test run, on both x86_64 and aarch64 (05 matrix). Nothing in the plan establishes that the async runner's batch composition, node ID assignment and content-addressed snapshot refs are byte-stable across scheduling and architectures. The existing tests assert semantic facts, not bytes.\n- **Failure mode:** An intermittent or architecture-specific CI failure in PR B, unrelated to schema correctness.\n- **Correction:**\n  - Commit a hand-built synthetic `graph-v1` golden, and test that it parses, analyzes to a committed report golden and reserializes byte-identically.\n  - For store export, keep the two-export byte comparison over one quiesced store, plus semantic assertions.\n  - Compare a store-export golden only if the fixture is shown to be deterministic. Record that as a precondition in the test.\n\n## Summary\n\nNo blocking findings for the PR B focus. Every explicit requirement has a location and a gate. The seven improvements are local corrections that tighten correctness evidence or remove unverified assumptions:\n\n1. validator rules derived from the scanner;\n2. `GraphInput` equality in B1;\n3. the structural trace-terminal fact and its assertion;\n4. verified store accessor and defined torn-tail behavior;\n5. honest duplicate labels;\n6. bounded scan memory;\n7. a deterministic golden.\n\nNone changes the selected DTO, shared-scan or CLI architecture.",
+    "ttft_ms": 111783,
+    "type": "result",
+    "duration_ms": 152227,
+    "uuid": "<redacted>",
+    "ttft_stream_ms": 778,
+    "time_to_request_ms": 62,
+    "first_content_frame_ms": 778,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-08T06:30:27.703Z"
+  }
+]

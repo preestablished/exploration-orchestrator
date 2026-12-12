@@ -1,0 +1,62 @@
+# 04 — PR B continued: orch-graph, trace visits and qualified reports
+
+Goal: make graph analysis executable outside Rust tests with the fixed private-runner commands. Prerequisite: checked schema/conversion from [03](03-orchestrator-schema-and-store.md). All new symbols/files here are proposed.
+
+## CLI and concrete store source
+
+Add the bin crate `bins/orch-graph/` with Cargo.toml, `src/main.rs` and `tests/cli.rs` under existing `bins/`. Workspace members already include `bins/*`; no member-list or workflow edit is necessary. Follow orchestratord's small hand-rolled parser. Depend on orch-server, orch-simstate, orch-clients/core as needed and existing serde_json; do not require a network service for file analysis/import. Keep parsing/file publication in the bin and graph logic in server library modules.
+
+```
+orch-graph export --state-dir <dir> --experiment <id> --config-hash <hex64> --out <graph.json> [--end-batch-exclusive <u64>]
+orch-graph analyze <graph.json> [--out <report.json>]
+orch-graph import-trace --rows <rows.jsonl> --out <graph.json> [--hash proj_hash|feat_digest|wram_digest] [--collapse-runs]
+```
+
+After gate B0 fixes its transitive reader, export uses `orch_simstate::world::PersistentServices::reload_readonly`, then its public `store.inner()` with the shared `export_graph` boundary. No async store adapter is required for this reconstructed store. Never call mutating reload or create a missing store. Before creating output or a temporary file, reject a destination beneath the resolved source directory, including symlinked output parents and existing destinations. Also reject an outside destination that aliases any source artifact by file identity. Test an existing journal destination, a new source descendant and symlinked-parent/hard-link routes: fail before publication with the complete source inventory unchanged. Require a stopped/quiesced journal for the whole read; help/docs state this operator precondition. Detect malformed or replay-divergent journals and fail. After readonly reconstruction reject stats.truncated_bytes > 0 as a torn/non-quiesced store before any output publication; the shared readonly inspector itself still permits a nonmutating intact prefix for tier2 pre-relaunch guards. Test the entire source-directory byte inventory before/after export and export failure, including a torn tail; no truncation, reclaim, new journal or checkpoint writes are allowed.
+
+This source is the persisted simulation journal, the repository's only current concrete store implementation. The generic `export_graph<S: SnapshotStoreClient>` library also works with the current in-memory store and future adapters. Do not claim production snapshot-store endpoint connectivity; that adapter is absent and outside these two PRs. Workload recordings use frame-export/import-trace independently of this limitation. No live attach, HTTP endpoint, service deployment or fake substitute for a workload hash is added.
+
+Analyze reads/validates the document, converts to GraphInput, calls existing `analyze` once and maps its report to the DTO. Without --out print exactly one compact JSON report plus LF to stdout; with --out publish the file and keep stdout empty. Export/import keep stdout empty; their output goes to --out. Help and errors do not masquerade as successful JSON. Reject unknown/repeated/incomplete args and input/output aliases. Use adjacent exclusive temporary outputs and atomic rename as in PR A; no existing final file is replaced on validation/analysis failure. Exit 2 for usage/schema/input errors, 1 for store/runtime/I/O failures; diagnostics identify a category and line/field without echoing private paths or raw input snippets. No timestamps or progress logs in deterministic output.
+
+## import-trace and one visit per retained run
+
+Add proposed `crates/orch-server/src/trace_import.rs`: `TraceHashBasis`, `import_trace(reader, hash_basis, collapse_runs)`. Stream JSONL; do not retain the full decoded feature vector. Validate each row against frame-export v1: exactly the six required top-level fields, exact u64 frame, all three lowercase 32-byte hashes, nonoverlapping stable/volatile names and permitted integer/null/bytes-digest values (a bytes string must be exactly blake3: followed by 64 lowercase hex digits). Reject duplicate JSON object keys and malformed records. Omit copying feature names/values into graph attrs. Report a bad line by number, not its contents.
+
+Frames start at 0 and must increase by exactly one with checked arithmetic. Reject gaps, duplicates, reordering, missing hashes and truncated JSON; a skipped frame would invent an edge. Treat whitespace-only records as invalid, while allowing an empty file and a last valid row without a trailing LF. Default chosen field is proj_hash; the enum accepts only the three fixed strings. Parse all row fields regardless of selected hash; do not silently accept malformed unused digests.
+
+Assign visit IDs 0..visits-1, depth equal to visit index, parent previous visit (root null). Use chosen digest as state_hash, nullable refs and no fabricated labels/job keys. Generic attrs: frame_start and frame_end inclusive, frame_count; for a noncollapsed visit these describe one frame. Use checked counters. NodeStatus=Frontier and expand_count=0 for every trace visit; these are placeholders for a recorded path, never evidence that alternate inputs were explored. Source kind qualifies them. Add only tree edges. Observations are empty: analyzer hash quotienting already turns a recorded return into a cycle.
+
+With --collapse-runs retain one node per maximal consecutive run of the chosen hash. Extend that node's end/count, and create its outgoing edge only when the selected hash changes. Equal hashes under another column do not affect collapsing. Returning to a hash after a different hash still creates another node whose parent is the prior visit; never deduplicate visit IDs by hash. This preserves actual traversal witnesses.
+
+Trace coverage: checkpoint_status=Stopped, checkpoint_end_exclusive=0, end_batch_exclusive=0, missing_batches=[], unsealed_batches=[], sealed_batch_count=0, node_row_count=visit_count, unknown_tail=false. These batch/checkpoint fields mean not applicable/zero for this source, not a real experiment checkpoint. Source metadata records actual frames/visits and `scan_complete=true` (include this explicit field in GraphSourceV1). Complete means all input records were scanned, not all possible actions.
+
+Empty input exports a valid trace-source graph with zero frames/visits/nodes/edges, null final_node and complete zero coverage. Its report has no components. This is the explicit empty-trace exception to the single-root store invariant; it also composes with PR A's zero-frame success. Nonempty trace final_node is the last visit ID. Validate trace parent chain, IDs/depths, counts and inclusive nonoverlapping contiguous ranges after graph deserialization, as well as initial row import. Require frame_count == frame_end - frame_start + 1 with checked arithmetic. Without collapsing each visit must cover exactly one frame. With collapsing adjacent visit hashes must differ, or the file could manufacture a false A-to-A self-cycle. Require visit_count == nodes.len == coverage.node_row_count; ranges partition all frames without gaps/overlaps, when collapse_runs=false require frames_read == visit_count, and in all cases require the checked sum of frame_count == frames_read. Equality is also allowed with collapse when no consecutive hashes repeat. Test tampered documents violating both rules. Do not trust editable source metadata for internal consistency. A valid hash_basis tag is producer-declared: graph-only validation cannot authenticate which original digest column supplied those bytes; retain rows and summary externally.
+
+## Report JSON and finite-trace interpretation
+
+Add proposed `crates/orch-server/src/report_json.rs` with `LoopReportV1` and explicit DTO conversions for vertices, nodes, components, witness hops and evidence. Top-level fields in order: schema_version=1, source, vertices, cyclic_sccs, terminal_sccs, attractor_candidates, unresolved_diagnostics, counts, coverage, interpretation. Preserve every analyzer field/value and deterministic ordering, including tree/duplicate witness evidence and currently/ever-unresolved distinctions. Use the same lowercase hex and enum codecs as the graph document. JSON represents the LoopReport plus interpretation; do not filter away inconvenient terminal components or recalculate graph facts.
+
+`interpretation` has closure_basis=`recorded_transitions`, scan_complete (derived from coverage), possible_input_coverage=`not_established`, and nullable trace_boundary `{final_node,state_hash}`. Always emit termination_reason: `end_of_trace` for a trace and null for a store. Pin it and nullable trace_boundary in store report goldens. Component DTOs have observed_trace_boundary=true only when their member hashes contain the final visit's hash, false otherwise. Every attractor candidate remains an observed candidate; no `proven` claim exists. A linear A→B→C has a trivial terminal SCC at C and no attractor candidate because analyze already requires cyclicity. Every nonempty single-walk trace has exactly one terminal SCC containing the final visit hash: every visited hash can reach that final hash along the recorded suffix. All trace attractor candidates therefore describe where the recording stopped; use cyclic_sccs for recorded loop evidence, and never treat a boundary candidate as a proven sink. A→B→A has a cyclic terminal candidate, but its boundary tag explicitly attributes observed closure to the finite trace. Do not force unknown_tail=true or coverage_incomplete=true to express this; those flags describe scan omissions. Preserve raw analyzer coverage exactly.
+
+For store exports preserve unknown_tail=true and missing/unsealed details from load_graph. The interpretation reiterates that budgets, pruning and untried inputs can hide exits, as existing docs/loop-detection.md states. A complete trace scan and a store's unknown tail have different meanings and must stay distinguishable.
+
+## Gates B3 and B4
+
+Add proposed `crates/orch-server/tests/trace_import.rs` and bin CLI tests. Required matrix:
+
+| Synthetic input | Expected observed behavior |
+| --- | --- |
+| empty | zero nodes/components, complete scan, no final node |
+| A | one trivial terminal, no cyclic SCC/candidate |
+| A,A without collapse | two visits, quotient self-loop with tree witness and one boundary-qualified attractor candidate |
+| A,A collapsed | one visit, frame_start=0, frame_end=1, frame_count=2, no cycle |
+| A,A,B,B,A collapsed | three visits, 2-hash cycle with real visit-hop evidence, boundary-qualified candidate |
+| A,B,A,C | cyclic A/B component with outgoing arc to trivial terminal C; A/B is not an attractor candidate |
+| Distinct per-column fixture | all three hash modes choose expected vertices and collapse ranges |
+| Bad/gapped/reordered/duplicate-key row | nonzero, line number, no final output or panic |
+
+Assert exactly one terminal SCC containing the final hash for every nonempty trace, every candidate boundary-tagged, and none for an empty trace. Also reject tampered trace documents with inconsistent source counts/final_node/ranges/topology, unknown hash_basis values or invalid source-field combinations, and malicious value types. Compare complete expected report facts and deterministic JSON rather than snapshotting only CLI exit status. Use a large synthetic path to check linear storage growth and iterative validation/SCC behavior; no benchmark project needed.
+
+B4 runs the actual binaries end to end with freshly PR A-generated synthetic rows and all three hash modes, including collapse. It checks summary/double-run parity, byte-identical repeated JSONL/import/report bytes, semantic node counts/ranges, complete coverage and boundary metadata. The command recipe is in 05. Cross-repo acceptance does not rely on running a private cartridge, uploading traces, or unblocking ekb2. Update schema/CLI docs with honest store-source and finite-trace examples; exclude offline metric scripts from product code.
+
+Extend the real store-export CLI test to run analyze on its graph and compare the JSON report facts against a DTO of analyze(load_graph(store)), including duplicate witness batch/job keys and unresolved diagnostics. Assert interpretation separately. Trace-only tests cannot cover duplicate witness serialization.

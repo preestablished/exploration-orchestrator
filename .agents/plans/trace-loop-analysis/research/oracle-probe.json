@@ -1,0 +1,6 @@
+{
+  "purpose": "Standalone path dependencies resolve inherited scorer workspace and public oracle functions",
+  "command": "cargo check --offline --quiet",
+  "exit_code": 0,
+  "stderr": ""
+}
