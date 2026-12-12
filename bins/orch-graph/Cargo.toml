@@ -1,0 +1,23 @@
+[package]
+name = "orch-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orch-server = { path = "../../crates/orch-server" }
+orch-simstate = { path = "../../crates/orch-simstate" }
+serde_json.workspace = true
+
+[dev-dependencies]
+orch-clients = { path = "../../crates/orch-clients" }
+orch-core = { path = "../../crates/orch-core" }
+orch-checkpoint = { path = "../../crates/orch-checkpoint" }
+orch-driver = { path = "../../crates/orch-driver" }
+orch-fakes = { path = "../../crates/orch-fakes" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+orch-sched = { path = "../../crates/orch-sched" }
+postcard.workspace = true
+blake3.workspace = true
+tempfile = "3"
