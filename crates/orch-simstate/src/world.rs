@@ -475,7 +475,11 @@ impl PersistentServices {
         break_mode: Option<BreakMode>,
         readonly: bool,
     ) -> std::io::Result<(Self, LoadStats)> {
-        let (records, stats) = Journal::load(dir)?;
+        let (records, stats) = if readonly {
+            Journal::load_readonly(dir)?
+        } else {
+            Journal::load(dir)?
+        };
         let (mut hypervisor, mut scorer, mut store, mut synth) = fresh_fakes();
 
         let applied: std::collections::HashMap<u64, u64> = records
@@ -487,16 +491,23 @@ impl PersistentServices {
             .collect();
         let check = |op_id: u64, digest: u64| {
             if break_mode.is_some() {
-                return;
+                return Ok(());
             }
             // A missing Applied frame means the crash landed between append
             // and apply — the re-invoked result is authoritative.
             if let Some(expected) = applied.get(&op_id) {
+                if readonly && digest != *expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "replay digest mismatch",
+                    ));
+                }
                 assert_eq!(
                     digest, *expected,
                     "replay digest mismatch at op {op_id}: hidden nondeterminism in the fakes"
                 );
             }
+            Ok(())
         };
 
         let mut max_op_id = 0u64;
@@ -510,34 +521,34 @@ impl PersistentServices {
                     check(
                         *op_id,
                         digest_response(&hypervisor.create_vm(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::HvRestoreSnapshot { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&hypervisor.restore_snapshot(*request)),
-                    );
+                    )?;
                 }
                 JournalRecord::HvFork { op_id, request } => {
-                    check(*op_id, digest_response(&hypervisor.fork(request.clone())));
+                    check(*op_id, digest_response(&hypervisor.fork(request.clone())))?;
                 }
                 JournalRecord::HvInjectInputs { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&hypervisor.inject_inputs(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::HvRun { op_id, request } => {
-                    check(*op_id, digest_response(&hypervisor.run(request.clone())));
+                    check(*op_id, digest_response(&hypervisor.run(request.clone())))?;
                 }
                 JournalRecord::HvTakeSnapshot { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&hypervisor.take_snapshot(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::HvDestroyVm { op_id, request } => {
-                    check(*op_id, digest_response(&hypervisor.destroy_vm(*request)));
+                    check(*op_id, digest_response(&hypervisor.destroy_vm(*request)))?;
                 }
                 JournalRecord::StCreateNode { op_id, request } => {
                     let mut request = request.clone();
@@ -547,43 +558,43 @@ impl PersistentServices {
                             orch_core::types::Score::new(request.progress_score.get() + 0.125)
                                 .expect("perturbed score stays finite");
                     }
-                    check(*op_id, digest_response(&store.create_node(request)));
+                    check(*op_id, digest_response(&store.create_node(request)))?;
                 }
                 JournalRecord::StUpdateNodes { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&store.update_nodes(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::StPutMetadata { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&store.put_metadata(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::StDeleteMetadata { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&store.delete_metadata(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::StPruneSubtree { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&store.prune_subtree(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::ScLoadFeatureMap { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&scorer.load_feature_map(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::ScLoadScoringProgram { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&scorer.load_scoring_program(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::ScScoreBatch { op_id, request } => {
                     if break_mode == Some(BreakMode::DropScorerReplay) {
@@ -592,19 +603,19 @@ impl PersistentServices {
                     check(
                         *op_id,
                         digest_response(&scorer.score_batch(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::ScCheckpointArchive { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&scorer.checkpoint_archive(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::ScRestoreArchive { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&scorer.restore_archive(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::ScReplayCommits { op_id, request } => {
                     if break_mode == Some(BreakMode::DropScorerReplay) {
@@ -613,22 +624,22 @@ impl PersistentServices {
                     check(
                         *op_id,
                         digest_response(&scorer.replay_commits(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::SyLoadMacroPack { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&synth.load_macro_pack(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::SyProposeBursts { op_id, request } => {
                     check(
                         *op_id,
                         digest_response(&synth.propose_bursts(request.clone())),
-                    );
+                    )?;
                 }
                 JournalRecord::SyMineMacros { op_id, request } => {
-                    check(*op_id, digest_response(&synth.mine_macros(request.clone())));
+                    check(*op_id, digest_response(&synth.mine_macros(request.clone())))?;
                 }
             }
         }
@@ -637,10 +648,6 @@ impl PersistentServices {
         // reopen — a fingerprint read must not mutate the state-dir (C3).
         // The returned world is journal-less and must not be driven further.
         if readonly {
-            println!(
-                "TIER2_SIM_RELOAD readonly frames={} truncated_bytes={}",
-                stats.frames, stats.truncated_bytes
-            );
             return Ok((
                 Self {
                     hypervisor: Persistent::new(hypervisor, None),

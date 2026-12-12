@@ -446,3 +446,29 @@ fn replay_digest_mismatch_panics() {
 
     let _ = PersistentServices::reload(dir.path());
 }
+
+#[test]
+fn readonly_digest_mismatch_is_an_error_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(dir.path()).unwrap();
+    let op_id = journal.append_op(
+        |op_id| JournalRecord::ReclaimSession { op_id },
+        RecordKind::Other,
+    );
+    // Reclaim has no checked response; use the same digest tripwire as resume.
+    let _ = op_id;
+    let request = orch_clients::snapshot_store::DeleteMetadataRequest {
+        key: MetadataKey::checkpoint("synthetic"),
+        expected_generation: MetadataExpectation::Unconditional,
+    };
+    let op_id = journal.append_op(
+        |op_id| JournalRecord::StDeleteMetadata { op_id, request },
+        RecordKind::Other,
+    );
+    journal.append_advisory(&JournalRecord::Applied { op_id, digest: 0 });
+    drop(journal);
+    let path = dir.path().join(orch_simstate::journal::JOURNAL_FILE);
+    let before = std::fs::read(&path).unwrap();
+    assert!(PersistentServices::reload_readonly(dir.path()).is_err());
+    assert_eq!(before, std::fs::read(path).unwrap());
+}
