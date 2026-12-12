@@ -1,0 +1,11 @@
+1. **Minor — Map validation can accept inputs the scorer rejects.**  
+   **Plan:** `01-contracts-and-canonical-hash.md`, “Decoder and map validity” and A0; `02-reference-workload-pr.md`, A2/A3.  
+   **Evidence:** `reference-workload/crates/refwork-featuremap/src/lib.rs:561` silently collapses duplicate region names into a map, while `state-scorer/crates/scorer-features/src/compile.rs:201` rejects them. RW’s `IntOrHex` also casts unsigned literals to `i64` unchecked (`lib.rs:47`): a guard literal of `18446744073709551615` becomes `-1`. The scorer’s predicate literals use checked `i64` parsing (`scorer-features/src/predicate.rs:58`). Widening comparisons afterward cannot recover the original value.  
+   **Fix:** Explicitly reject duplicate regions and overflowing guard literals before projection. Add synthetic negative cases proving rejection before output creation; include scorer rejection comparisons in A0.
+
+2. **Minor — B4’s CI placement is ambiguous and could introduce an unintended checkout requirement.**  
+   **Plan:** `05-execution-handoff.md`, “Cross-repository B4 recipe,” line 47 says CI acceptance tests run a temporary-directory variant of the joint recipe.  
+   **Evidence:** EO’s `.github/workflows/ci.yaml:17` checks out EO and control-plane only; its workspace tests run at line 37. RW’s `.github/workflows/ci.yaml:17` likewise does not supply EO. Neither existing job can execute both actual binaries as B4 requires.  
+   **Fix:** State explicitly that B4 is a mandatory joint pre-merge acceptance run outside repository CI, with both revisions and results recorded. Keep ordinary CI tests repository-local, using synthetic fixtures. Remove wording suggesting the full joint recipe runs in existing CI.
+
+The plan is sound overall, with these minor corrections. Its canonical encoding matches the scorer’s actual raw-byte hash definition; discretization and validity masks correctly remain outside that hash. Replay matches `double_run`, and the visit mapping, run collapsing, coverage, and terminal-component qualifications agree with the analyzer. Version rejection, deterministic serialization, synthetic fixtures, and independent canonical vectors have appropriate gates. I found no blocker requiring an architectural change or CI workflow edit. No files were changed and no builds or tests were run.

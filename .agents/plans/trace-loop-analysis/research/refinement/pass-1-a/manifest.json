@@ -7,7 +7,7 @@
     "prompt_sha256": "483a1233471a9076e9ba6b9852e622c5439d876e768a93adbb7d6889d838b1ca",
     "reported_model": "claude-opus-5-5",
     "command": [
-      "<home>/.local/bin/claude",
+      "claude",
       "--safe-mode",
       "--print",
       "--model",
@@ -35,7 +35,7 @@
     "prompt_sha256": "483a1233471a9076e9ba6b9852e622c5439d876e768a93adbb7d6889d838b1ca",
     "reported_model": null,
     "command": [
-      "<home>/.local/bin/codex",
+      "codex",
       "--ask-for-approval",
       "never",
       "exec",
@@ -65,7 +65,7 @@
     "prompt_sha256": "483a1233471a9076e9ba6b9852e622c5439d876e768a93adbb7d6889d838b1ca",
     "reported_model": "grok-4.7",
     "command": [
-      "<home>/.local/bin/grok",
+      "grok",
       "--single",
       "<prompt>",
       "--model",

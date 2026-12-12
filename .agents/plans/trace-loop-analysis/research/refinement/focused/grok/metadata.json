@@ -6,7 +6,7 @@
   "prompt_sha256": "512f7b221dda1c9622cdff1c9b17f72e2825e4a763f17152a432f6a40fb2f639",
   "reported_model": "grok-4.7",
   "command": [
-    "<home>/.local/bin/grok",
+    "grok",
     "--single",
     "<prompt>",
     "--model",

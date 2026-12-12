@@ -2,6 +2,19 @@
 
 Planning only: none of the implementation commands or tests below ran in this session. A later explicitly authorized implementation session owns source changes, tracker claims, commits and publication. The two existing beans remain open; ekb2 remains blocked. No plan is registered in the shared hub during this no-commit/no-push session.
 
+## CLI contracts
+
+The fixed runner commands remain unchanged. The export command's concrete source flags are also pinned here:
+
+```text
+refwork-verify frame-export --rom <cartridge-file> --map <feature-map.yaml> --padlog <padlog> --out <rows.jsonl> [--frames <n>]
+orch-graph export --state-dir <dir> --experiment <id> --config-hash <hex64> --out <graph.json> [--end-batch-exclusive <u64>]
+orch-graph analyze <graph.json> [--out <report.json>]
+orch-graph import-trace --rows <rows.jsonl> --out <graph.json> [--hash proj_hash|feat_digest|wram_digest] [--collapse-runs]
+```
+
+No `--summary` extension is planned. Preserve frame-export's six-key rows and one-line four-key summary exactly as 01 specifies. Retain and externally bind the summary to its rows for projection provenance. Store exports preserve their scorer-assigned identities; the concrete simulation store uses fake grid hashes, while trace proj_hash uses the actual canonical projection.
+
 ## Package sequence and stop/go gates
 
 | Order | PR / owner | Files and contract | Required evidence |
@@ -44,7 +57,9 @@ These targeted commands are not substitutes for the complete commands below.
 
 ## Cross-repository B4 recipe
 
-Proposed RW example frame_export_fixture accepts one output directory and generates a synthetic cartridge.bin, feature-map.yaml and trace.padlog, using xtask::build_synth_rom. It produces no operator data and no success rows itself. Use a non-existing scratch path as TRACE_FIXTURE_DIR; both sessions must refer to that same absolute path through the environment variable. Do not write an absolute example path into committed docs. The CI acceptance tests run their own temporary-directory variant; this recipe proves the independently built CLI boundary without editing workflows.
+B4 is mandatory joint pre-merge acceptance outside repository CI. Run both actual binaries at the candidate PR revisions and record both commit SHAs, command results, row/summary/graph/report digests and A0 evidence with the PR handoff. Existing workflows do not provide both implementation repos; ordinary CI exercises repository-local synthetic tests only. B4 adds no checkout requirement or workflow edit.
+
+Proposed RW example frame_export_fixture accepts one output directory and generates a synthetic cartridge.bin, feature-map.yaml and trace.padlog, using xtask::build_synth_rom. Generate more than one frame, one stable feature from an unchanged synthetic field, and a volatile synthetic frame counter that changes during replay. Derive fixture coordinates from the synthetic program; never copy an operator map. Assert a single projected hash while decoded-feature and full-RAM hashes vary. A per-frame-changing stable feature would prevent the intended projection collapse because canonical hashing ignores discretization. This fixture demonstrates a coarse repeated projection with changing finer data; B3 separately proves departure/return cycles. It produces no operator data and no success rows itself. Use a non-existing scratch path as TRACE_FIXTURE_DIR; both sessions must refer to that same path through the environment variable. Do not write an absolute example path into committed docs.
 
 Run from reference-workload (bash):
 
@@ -70,6 +85,10 @@ assert s["schema_version"] == 1 and s["chain_hash"] == d["chain_a"]
 assert s["frames"] == len(rows) and rows
 assert s["projection"].startswith("determinism.state-scorer.canonical.v1:")
 assert [r["frame"] for r in rows] == list(range(len(rows)))
+assert len(rows) > 1
+assert len({r["proj_hash"] for r in rows}) == 1
+assert len({r["feat_digest"] for r in rows}) > 1
+assert len({r["wram_digest"] for r in rows}) > 1
 PYTHON
 ```
 
@@ -96,14 +115,32 @@ for basis in ("proj_hash", "feat_digest", "wram_digest"):
     r = json.loads((p / (basis + ".report.json")).read_text())
     visits = 1 + sum(a[basis] != b[basis] for a, b in zip(rows, rows[1:]))
     assert g["source"]["hash_basis"] == basis and len(g["nodes"]) == visits
+    assert g["source"]["collapse_runs"] is True
+    assert g["source"]["frames_read"] == len(rows)
+    assert g["source"]["visit_count"] == visits
+    if basis == "proj_hash":
+        assert 1 <= visits < len(rows)
+    else:
+        assert visits > 1
     assert g["coverage"]["unknown_tail"] is False
     assert g["source"]["scan_complete"] is True
+    cursor = 0
+    for i, node in enumerate(g["nodes"]):
+        attrs = node["attrs"]
+        assert node["id"] == i and node["parent"] == (i - 1 if i else None)
+        assert attrs["frame_start"] == cursor
+        assert attrs["frame_count"] == attrs["frame_end"] - cursor + 1
+        assert attrs["frame_count"] > 0
+        assert all(row[basis] == node["state_hash"] for row in rows[cursor:attrs["frame_end"] + 1])
+        cursor = attrs["frame_end"] + 1
+    assert cursor == len(rows)
     assert g["nodes"][-1]["attrs"]["frame_end"] == len(rows) - 1
     assert r["coverage"] == g["coverage"]
     assert len(r["terminal_sccs"]) == 1
     assert g["nodes"][-1]["state_hash"] in r["terminal_sccs"][0]["members"]
     assert all(c["observed_trace_boundary"] for c in r["attractor_candidates"])
     assert r["interpretation"]["termination_reason"] == "end_of_trace"
+    assert r["interpretation"]["collapse_runs"] is True
     assert r["interpretation"]["possible_input_coverage"] == "not_established"
     assert r["interpretation"]["trace_boundary"]["final_node"] == g["nodes"][-1]["id"]
 PYTHON
@@ -170,7 +207,7 @@ The final line is the separate tier2-chaos-smoke job with a 30-minute workflow b
 
 ## Definition of done and handoff
 
-Both PRs pass their targeted gates and the existing full CI matrix; canonical golden provenance is independent; B4 passes using actual exporter rows. New graph/report docs agree with goldens and CLI help. Unknown versions/malformed inputs fail without panic. No source, tests or fixtures carry private game/ROM identity, operator feature offsets, private paths or raw captured memory/framebuffer. Review all changed artifacts and PR prose with clean-room sentinel searches. No .github change is planned. No flags, migrations, compatibility layer, service deployment or operator data ingestion are required. A revert removes only these tools; quiesced store export has no mutations to roll back.
+Both PRs pass their targeted gates and the existing full CI matrix; canonical golden provenance is independent; B4 passes outside CI using actual exporter rows with both tested revisions recorded. New graph/report docs agree with goldens and CLI help. Unknown versions/malformed inputs fail without panic; duplicate keys are rejected before map insertion, and duplicate regions/original-literal overflow fail before export output creation. No source, tests or fixtures carry private game/ROM identity, operator feature offsets, private paths or raw captured memory/framebuffer. Review all changed artifacts and PR prose with clean-room sentinel searches; raw model transport transcripts are excluded from the plan as recorded in research/artifact-redaction.md. No .github change is planned. No flags, migrations, compatibility layer, service deployment or operator data ingestion are required. A revert removes only these tools; quiesced store export has no mutations to roll back.
 
 The future implementer records checks actually run versus matrix evidence supplied by CI, fixture/vector hashes, actual dependency pins, and any unresolved gate with owner/unblock evidence. It does not call a locally tested single architecture the full matrix. Commit/push/PR actions need later implementation authorization, not this planning request.
 

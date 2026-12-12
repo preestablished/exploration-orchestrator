@@ -6,7 +6,7 @@
   "prompt_sha256": "483a1233471a9076e9ba6b9852e622c5439d876e768a93adbb7d6889d838b1ca",
   "reported_model": null,
   "command": [
-    "<home>/.local/bin/codex",
+    "codex",
     "--ask-for-approval",
     "never",
     "exec",

@@ -1,0 +1,70 @@
+{
+  "reason": "Plan review O5: omit raw model transport with embedded source coordinates; retain responses, packet hashes and invocation metadata.",
+  "files": [
+    {
+      "path": "research/proposals/divergence-sol/sol/stdout.jsonl",
+      "bytes": 12107,
+      "sha256": "6fc7171ae4732201400a5d2c214230448ea829e08a9e6103396328154f21a730"
+    },
+    {
+      "path": "research/proposals/pass-1/grok/stdout.jsonl",
+      "bytes": 99734,
+      "sha256": "6db81ae2796da3e60faf1663ddde0bcd9a656a105b9ada54e1cfa149bc0f0ad7"
+    },
+    {
+      "path": "research/proposals/pass-1/opus/stdout.jsonl",
+      "bytes": 94127,
+      "sha256": "17bb221ae8c5b07e8bbedfd8b2bec2ed3c7152681d61a17301cf01d9b85dfe9e"
+    },
+    {
+      "path": "research/proposals/pass-1/sol/stdout.jsonl",
+      "bytes": 17151,
+      "sha256": "9336a87ca013c9c42760c97fac5f4b12a4fb54b7125e0fc48df8caa66543815e"
+    },
+    {
+      "path": "research/refinement/focused/grok/stdout.jsonl",
+      "bytes": 358544,
+      "sha256": "0d9474dcc0320daf15d7dea6a9b3f99b98b65d477f33af6a2c5907f9970c2741"
+    },
+    {
+      "path": "research/refinement/focused/opus/stdout.jsonl",
+      "bytes": 53394,
+      "sha256": "72f770d0f62d3e06a738a8faa4df32b56b57b78837098ff9825b7dc15c0f642c"
+    },
+    {
+      "path": "research/refinement/focused/sol/stdout.jsonl",
+      "bytes": 4882,
+      "sha256": "979c8cb3f4f553afd2e29806ee51fad84ae0acfc5195c2c343f2c5d0d0eea9d9"
+    },
+    {
+      "path": "research/refinement/pass-1-a/grok/stdout.jsonl",
+      "bytes": 521786,
+      "sha256": "1391ef58eca5571174e0bce967b16b03d3b17418fd10b6b46ad0784f13d6b00c"
+    },
+    {
+      "path": "research/refinement/pass-1-a/opus/stdout.jsonl",
+      "bytes": 90277,
+      "sha256": "8b6cbc3f918f2cdb0256c3d8da6c9f6bc6a0fbfa34c30e62647a87ba5fb917dd"
+    },
+    {
+      "path": "research/refinement/pass-1-a/sol/stdout.jsonl",
+      "bytes": 4644,
+      "sha256": "ed0149ea5639d5993736049113662189b981d26888a1e6e0f3ec8d69b6a8b2e2"
+    },
+    {
+      "path": "research/refinement/pass-1-b/grok/stdout.jsonl",
+      "bytes": 590806,
+      "sha256": "ae5ccdd4f9b3dba67700a9dddfea845938cc17d9954976e6133c9ca7028d02b3"
+    },
+    {
+      "path": "research/refinement/pass-1-b/opus/stdout.jsonl",
+      "bytes": 94655,
+      "sha256": "0df5108bf7692f504556f7102c5ecd61dde472490686c8735ebb20e7591e8c3c"
+    },
+    {
+      "path": "research/refinement/pass-1-b/sol/stdout.jsonl",
+      "bytes": 6466,
+      "sha256": "e914d459080622750b039f6377374d433223b9f575e44afa98cbe1c5392bdd7a"
+    }
+  ]
+}
