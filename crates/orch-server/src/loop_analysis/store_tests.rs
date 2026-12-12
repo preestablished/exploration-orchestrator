@@ -263,6 +263,23 @@ async fn offline_graph_uses_a_match_resolved_after_first_seal() {
     };
     put(&mut store, key, postcard::to_allocvec(&row).unwrap());
     let graph = load_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap();
+    let exported = crate::graph_export::export_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap();
+    let occurrence = exported
+        .edges
+        .iter()
+        .find(|edge| {
+            edge.kind == crate::graph_schema::EdgeKind::Duplicate && edge.batch_seq == Some(0)
+        })
+        .unwrap();
+    assert!(occurrence.label.is_none());
+    assert_eq!(occurrence.to, Some(0));
+    assert!(occurrence.saw_unresolved);
+    let decoded = crate::graph_schema::ExplorationGraphV1::parse(&exported.bytes().unwrap())
+        .unwrap()
+        .to_graph_input()
+        .unwrap();
+    assert_eq!(graph, decoded);
+    assert_eq!(analyze(&graph), analyze(&decoded));
     assert!(graph.observations.iter().any(|occurrence| {
         occurrence.batch_seq == 0
             && occurrence.matched == Some(NodeId::ROOT)
