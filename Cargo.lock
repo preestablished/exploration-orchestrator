@@ -642,6 +642,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "orch-graph"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "orch-checkpoint",
+ "orch-clients",
+ "orch-core",
+ "orch-driver",
+ "orch-fakes",
+ "orch-sched",
+ "orch-server",
+ "orch-simstate",
+ "postcard",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "orch-proto"
 version = "0.1.0"
 dependencies = [
@@ -682,6 +701,7 @@ dependencies = [
  "prost",
  "prost-types",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tokio",
  "tokio-stream",

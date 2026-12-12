@@ -188,6 +188,23 @@ pub fn load_graph<S: SnapshotStoreClient>(
     config_hash: &[u8; 32],
     end_batch_exclusive: Option<u64>,
 ) -> Result<GraphInput, LoopAnalysisError> {
+    Ok(scan_store(store, experiment_id, config_hash, end_batch_exclusive)?.input)
+}
+
+pub(crate) struct StoreScan {
+    pub input: GraphInput,
+    pub rows: Vec<NodeMeta>,
+    pub origins: BTreeMap<NodeId, (u64, u32)>,
+    pub provenance_conflict: bool,
+    pub duplicate_labels: BTreeMap<(u64, u32), orch_clients::input_synth::BurstId>,
+}
+
+pub(crate) fn scan_store<S: SnapshotStoreClient>(
+    store: &S,
+    experiment_id: &str,
+    config_hash: &[u8; 32],
+    end_batch_exclusive: Option<u64>,
+) -> Result<StoreScan, LoopAnalysisError> {
     let marker = read_metadata(store, MetadataKey::transition_format(experiment_id))?
         .ok_or(LoopAnalysisError::UnsupportedStore)?;
     decode_format(&marker, experiment_id).map_err(decode_error)?;
@@ -232,6 +249,10 @@ pub fn load_graph<S: SnapshotStoreClient>(
         unknown_tail: true,
     };
     let mut observations = Vec::new();
+    let row_index: BTreeMap<_, _> = rows.iter().map(|r| (r.node_id, r)).collect();
+    let mut origins = BTreeMap::new();
+    let mut provenance_conflict = false;
+    let mut duplicate_labels = BTreeMap::new();
     for seq in 0..end {
         let Some(bytes) = read_metadata(store, MetadataKey::transition_batch(experiment_id, seq))?
         else {
@@ -254,6 +275,53 @@ pub fn load_graph<S: SnapshotStoreClient>(
             coverage.sealed_batch_count += 1;
         } else {
             coverage.unsealed_batches.push(seq);
+        }
+        let mut record_origin = |node: NodeId,
+                                 hash: StateHash,
+                                 burst: orch_clients::input_synth::BurstId,
+                                 job: u32|
+         -> Result<(), LoopAnalysisError> {
+            if let Some(row) = row_index.get(&node) {
+                let attrs = decode_node_attrs(&row.attrs)
+                    .map_err(|e| LoopAnalysisError::Malformed(e.to_string()))?;
+                if row.parent_node_id != Some(batch.parent)
+                    || attrs.synth.state_hash != hash
+                    || attrs
+                        .synth
+                        .created_by_burst
+                        .as_ref()
+                        .is_some_and(|b| b.burst.burst_id != burst)
+                {
+                    provenance_conflict = true;
+                    return Ok(());
+                }
+                if origins
+                    .insert(node, (seq, job))
+                    .is_some_and(|old| old != (seq, job))
+                {
+                    provenance_conflict = true;
+                }
+            }
+            Ok(())
+        };
+        if let Some(decisions) = &batch.decisions {
+            for (job, decision) in decisions.iter().enumerate() {
+                if let Some(d) = decision {
+                    if let Some(node) = d.commit.node_id {
+                        record_origin(node, d.hash, d.burst, job as u32)?;
+                    }
+                    if batch.observations.contains_key(&(job as u32)) {
+                        duplicate_labels.insert((seq, job as u32), d.burst);
+                    }
+                }
+            }
+        }
+        if let Some(summary) = &batch.summary {
+            for (job, slot) in summary.slots.iter().enumerate() {
+                if let crate::transition_log::SealedSlot::Retained(r) = slot {
+                    record_origin(r.node, r.hash, r.burst, job as u32)?;
+                }
+            }
         }
         for (job_idx, observation) in batch.observations {
             if let Some(matched) = observation.matched {
@@ -278,10 +346,16 @@ pub fn load_graph<S: SnapshotStoreClient>(
             });
         }
     }
-    Ok(GraphInput {
-        nodes: nodes.into_values().collect(),
-        observations,
-        coverage,
+    Ok(StoreScan {
+        input: GraphInput {
+            nodes: nodes.into_values().collect(),
+            observations,
+            coverage,
+        },
+        rows,
+        origins,
+        provenance_conflict,
+        duplicate_labels,
     })
 }
 

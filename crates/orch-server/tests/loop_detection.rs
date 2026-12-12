@@ -29,7 +29,21 @@ use support::{config_hash, runner_config, sources, FakeWorld, SharedSink, EXPERI
 async fn graph(world: &FakeWorld, cfg: &RunnerConfig, bound: Option<u64>) -> GraphInput {
     let store = world.store.service();
     let store = store.lock().await;
-    load_graph(&*store, &cfg.experiment_id, &cfg.config_hash, bound).unwrap()
+    let input = load_graph(&*store, &cfg.experiment_id, &cfg.config_hash, bound).unwrap();
+    let exported = orch_server::graph_export::export_graph(
+        &*store,
+        &cfg.experiment_id,
+        &cfg.config_hash,
+        bound,
+    )
+    .unwrap();
+    let decoded = orch_server::graph_schema::ExplorationGraphV1::parse(&exported.bytes().unwrap())
+        .unwrap()
+        .to_graph_input()
+        .unwrap();
+    assert_eq!(input, decoded);
+    assert_eq!(analyze(&input), analyze(&decoded));
+    input
 }
 
 fn fixture_config(k: u32, batches: u64) -> RunnerConfig {
