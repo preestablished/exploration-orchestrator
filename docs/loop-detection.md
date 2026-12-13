@@ -105,3 +105,10 @@ ledger without changing that projection. The event and offline report
 contracts still use the enriched ledger. This release uses the existing shared
 proto dependency. Observatory UI, M6 infrastructure and private trace
 analysis remain deferred.
+
+The offline commands and versioned interchange are documented in
+[Exploration graph v1](exploration-graph-schema.md). Use orch-graph export for
+a quiesced simulation journal, import-trace for frame-export rows, and analyze
+for JSON reports. Trace reports explicitly distinguish complete file scanning
+from possible-input coverage and qualify terminal candidates at the recording
+boundary. Collapsing equal runs distinguishes departure/return from staying.

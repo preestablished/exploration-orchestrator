@@ -1,0 +1,30 @@
+{
+  "seat": "sol",
+  "requested_model": "gpt-6.1-sol",
+  "status": "complete",
+  "started_at": "2026-12-12T18:07:33.709837+00:00",
+  "prompt_sha256": "ccf3883dba96a8597f18eec584838aef28ff8ce2598c55d807b2cfc79f12a52f",
+  "reported_model": null,
+  "command": [
+    "codex",
+    "--ask-for-approval",
+    "never",
+    "exec",
+    "--ignore-user-config",
+    "--skip-git-repo-check",
+    "--ephemeral",
+    "--sandbox",
+    "read-only",
+    "--model",
+    "gpt-6.1-sol",
+    "-c",
+    "model_reasoning_effort=\"high\"",
+    "--json",
+    "--output-last-message",
+    "<disposable-workspace>/response.md",
+    "-"
+  ],
+  "exit_code": 0,
+  "usage_models": [],
+  "duration_seconds": 129.02
+}

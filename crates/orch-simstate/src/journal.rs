@@ -87,6 +87,13 @@ fn torn_hook_from_env() -> Option<TornHook> {
     Some(TornHook { kind, nth, seen: 0 })
 }
 
+/// Decoded prefix and its absolute repair boundary.
+struct JournalScan {
+    records: Vec<JournalRecord>,
+    stats: LoadStats,
+    valid_end: u64,
+}
+
 /// Append-only journal over `<dir>/journal.v1`.
 pub struct Journal {
     file: File,
@@ -205,75 +212,88 @@ impl Journal {
     /// An empty file (SIGKILL between create and the header write) loads
     /// empty; a nonempty journal must start with a version-1 header.
     pub fn load(dir: &Path) -> std::io::Result<(Vec<JournalRecord>, LoadStats)> {
-        let path = dir.join(JOURNAL_FILE);
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
-        let mut bytes = Vec::new();
-        (&file).read_to_end(&mut bytes)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(JOURNAL_FILE))?;
+        let result = match Self::scan(&file) {
+            Ok(result) => result,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                panic!("journal corruption: {error}")
+            }
+            Err(error) => return Err(error),
+        };
+        if result.stats.truncated_bytes > 0 {
+            file.set_len(result.valid_end)?;
+            file.sync_data()?;
+        }
+        Ok((result.records, result.stats))
+    }
 
+    /// Inspect the intact prefix without creating, repairing or writing a file.
+    /// `truncated_bytes` is the number of trailing bytes a resume would remove.
+    pub fn load_readonly(dir: &Path) -> std::io::Result<(Vec<JournalRecord>, LoadStats)> {
+        let scan = Self::scan(&File::open(dir.join(JOURNAL_FILE))?)?;
+        Ok((scan.records, scan.stats))
+    }
+
+    fn scan(mut file: &File) -> std::io::Result<JournalScan> {
+        let invalid = |offset| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid journal at byte {offset}"),
+            )
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         let mut records = Vec::new();
-        let mut offset = 0usize;
-        let mut torn_at: Option<usize> = None;
+        let mut offset = 0;
         while offset < bytes.len() {
             match parse_frame(&bytes, offset) {
                 FrameParse::Ok { record, next } => {
                     records.push(*record);
                     offset = next;
                 }
-                FrameParse::Torn => {
-                    torn_at = Some(offset);
-                    break;
-                }
-                FrameParse::CorruptLen { len } => panic!(
-                    "journal {path:?}: implausible frame length {len} at byte {offset} \
-                     (> {MAX_FRAME_LEN}) — corruption, not a torn tail"
-                ),
+                FrameParse::Torn => break,
+                FrameParse::CorruptLen => return Err(invalid(offset)),
                 FrameParse::Corrupt { next } => {
-                    // Torn tail or mid-file corruption? Decide by attempting
-                    // to parse past the bad frame: any valid frame after it
-                    // means the file kept growing after the damage.
                     let mut probe = next;
                     while probe < bytes.len() {
                         match parse_frame(&bytes, probe) {
-                            FrameParse::Ok { .. } => panic!(
-                                "journal {path:?}: corrupt frame at byte {offset} followed by \
-                                 valid frames — mid-file corruption, not a torn tail"
-                            ),
-                            FrameParse::CorruptLen { len } => panic!(
-                                "journal {path:?}: implausible frame length {len} at byte {probe} \
-                                 (> {MAX_FRAME_LEN}) — corruption, not a torn tail"
-                            ),
+                            FrameParse::Ok { .. } | FrameParse::CorruptLen => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("mid-file corruption at byte {offset}"),
+                                ))
+                            }
                             FrameParse::Corrupt { next } => probe = next,
                             FrameParse::Torn => break,
                         }
                     }
-                    torn_at = Some(offset);
                     break;
                 }
             }
         }
-
-        let mut truncated_bytes = 0u64;
-        if let Some(torn_at) = torn_at {
-            truncated_bytes = (bytes.len() - torn_at) as u64;
-            file.set_len(torn_at as u64)?;
-            file.sync_data()?;
+        if records.first().is_some_and(|first| {
+            *first
+                != JournalRecord::Header {
+                    version: JOURNAL_VERSION,
+                }
+        }) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported or missing version header",
+            ));
         }
-
-        if let Some(first) = records.first() {
-            assert_eq!(
-                first,
-                &JournalRecord::Header {
-                    version: JOURNAL_VERSION
-                },
-                "journal {path:?}: unsupported or missing version header"
-            );
-        }
-
         let stats = LoadStats {
             frames: records.len() as u64,
-            truncated_bytes,
+            truncated_bytes: (bytes.len() - offset) as u64,
         };
-        Ok((records, stats))
+        Ok(JournalScan {
+            records,
+            stats,
+            valid_end: offset as u64,
+        })
     }
 }
 
@@ -286,8 +306,8 @@ enum FrameParse {
     Torn,
     /// Length field exceeds `MAX_FRAME_LEN`: unambiguous corruption (a torn
     /// tail keeps its true small length), so no following frame can be
-    /// recovered — load panics rather than truncating.
-    CorruptLen { len: usize },
+    /// recovered — writable load panics; readonly inspection returns InvalidData.
+    CorruptLen,
     /// Complete-length frame whose checksum or decode fails.
     Corrupt { next: usize },
 }
@@ -300,7 +320,7 @@ fn parse_frame(bytes: &[u8], offset: usize) -> FrameParse {
     let len = u32::from_le_bytes(remaining[..4].try_into().expect("4 bytes")) as usize;
     let checksum = u64::from_le_bytes(remaining[4..12].try_into().expect("8 bytes"));
     if len > MAX_FRAME_LEN {
-        return FrameParse::CorruptLen { len };
+        return FrameParse::CorruptLen;
     }
     if remaining.len() < FRAME_HEADER_LEN + len {
         return FrameParse::Torn;
@@ -436,5 +456,105 @@ mod tests {
             );
         }
         let _ = Journal::load(dir.path());
+    }
+}
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+    #[test]
+    fn inspection_never_repairs_or_requires_write_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::create(dir.path()).unwrap();
+        j.append_op(
+            |op_id| JournalRecord::ReclaimSession { op_id },
+            RecordKind::Other,
+        );
+        drop(j);
+        let path = dir.path().join(JOURNAL_FILE);
+        let clean = std::fs::read(&path).unwrap();
+        let (records, stats) = Journal::load_readonly(dir.path()).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(stats.truncated_bytes, 0);
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[1, 2, 3]).unwrap();
+        drop(f);
+        let before = std::fs::read(&path).unwrap();
+        let (prefix, stats) = Journal::load_readonly(dir.path()).unwrap();
+        assert_eq!(records, prefix);
+        assert_eq!(stats.truncated_bytes, 3);
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert!(Journal::load_readonly(dir.path()).is_ok());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // Restore a clean journal; a corrupt version is always an error.
+        let mut p = std::fs::metadata(&path).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            p.set_mode(0o600);
+        }
+        std::fs::set_permissions(&path, p).unwrap();
+        std::fs::write(&path, clean).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[FRAME_HEADER_LEN + 1] = 2;
+        let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let checksum = truncated_blake3(&bytes[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len]);
+        bytes[4..12].copy_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Journal::load_readonly(dir.path()).is_err());
+        assert_eq!(bytes, std::fs::read(&path).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod readonly_corruption_tests {
+    use super::*;
+    #[test]
+    fn inspection_reports_corruption_without_repair_or_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::create(dir.path()).unwrap();
+        j.append_op(
+            |op_id| JournalRecord::ReclaimSession { op_id },
+            RecordKind::Other,
+        );
+        j.append_op(
+            |op_id| JournalRecord::ReclaimSession { op_id },
+            RecordKind::Other,
+        );
+        drop(j);
+        let path = dir.path().join(JOURNAL_FILE);
+        let clean = std::fs::read(&path).unwrap();
+        let first = FRAME_HEADER_LEN + u32::from_le_bytes(clean[..4].try_into().unwrap()) as usize;
+        let second = first
+            + FRAME_HEADER_LEN
+            + u32::from_le_bytes(clean[first..first + 4].try_into().unwrap()) as usize;
+        for (offset, length) in [(first, false), (first, true), (second, true)] {
+            let mut corrupt = clean.clone();
+            if length {
+                corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            } else {
+                corrupt[offset + FRAME_HEADER_LEN] ^= 1;
+            }
+            std::fs::write(&path, &corrupt).unwrap();
+            assert_eq!(
+                Journal::load_readonly(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        }
+        let mut corrupt = clean.clone();
+        corrupt[second + FRAME_HEADER_LEN] ^= 1;
+        std::fs::write(&path, &corrupt).unwrap();
+        let (prefix, stats) = Journal::load_readonly(dir.path()).unwrap();
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(stats.truncated_bytes as usize, clean.len() - second);
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        Journal::load(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), clean[..second]);
+        Journal::load(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), clean[..second]);
     }
 }

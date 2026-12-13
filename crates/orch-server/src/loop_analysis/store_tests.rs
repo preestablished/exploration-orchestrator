@@ -108,7 +108,7 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root.clone()
     };
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[root.clone(), row_a, row_b]),
+        validate_rows(EXPERIMENT_ID, &[root.clone(), row_a, row_b]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed(
             "invalid node parent or depth".into()
         ))
@@ -118,13 +118,13 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root.clone()
     };
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[root.clone(), second_root]),
+        validate_rows(EXPERIMENT_ID, &[root.clone(), second_root]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed(
             "invalid node parent or depth".into()
         ))
     );
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[root.clone(), root.clone()]),
+        validate_rows(EXPERIMENT_ID, &[root.clone(), root.clone()]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed("duplicate node ID".into()))
     );
     let wrong_experiment = NodeMeta {
@@ -132,7 +132,7 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root.clone()
     };
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[wrong_experiment]),
+        validate_rows(EXPERIMENT_ID, &[wrong_experiment]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Scope)
     );
     let bad_attrs = NodeMeta {
@@ -140,7 +140,7 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root
     };
     assert!(matches!(
-        validate_tree(EXPERIMENT_ID, &[bad_attrs]),
+        validate_rows(EXPERIMENT_ID, &[bad_attrs]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed(_))
     ));
 }
@@ -263,6 +263,23 @@ async fn offline_graph_uses_a_match_resolved_after_first_seal() {
     };
     put(&mut store, key, postcard::to_allocvec(&row).unwrap());
     let graph = load_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap();
+    let exported = crate::graph_export::export_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap();
+    let occurrence = exported
+        .edges
+        .iter()
+        .find(|edge| {
+            edge.kind == crate::graph_schema::EdgeKind::Duplicate && edge.batch_seq == Some(0)
+        })
+        .unwrap();
+    assert!(occurrence.label.is_none());
+    assert_eq!(occurrence.to, Some(0));
+    assert!(occurrence.saw_unresolved);
+    let decoded = crate::graph_schema::ExplorationGraphV1::parse(&exported.bytes().unwrap())
+        .unwrap()
+        .to_graph_input()
+        .unwrap();
+    assert_eq!(graph, decoded);
+    assert_eq!(analyze(&graph), analyze(&decoded));
     assert!(graph.observations.iter().any(|occurrence| {
         occurrence.batch_seq == 0
             && occurrence.matched == Some(NodeId::ROOT)
@@ -309,4 +326,86 @@ async fn scans_after_missing_keys_and_ignores_removed_wal() {
             checkpoint: 3
         })
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn export_requires_sealed_retained_rows_and_preserves_their_labels() {
+    use crate::graph_export::export_graph;
+    use crate::graph_schema::{EdgeKind, Hex32, LabelV1};
+    use crate::transition_log::{RetainedSlot, SealedSlot};
+    use orch_clients::snapshot_store::{NodeUpdate, UpdateNodesRequest};
+    use orch_driver::node_attrs::{decode_node_attrs, encode_node_attrs};
+    let (world, hash) = fixture().await;
+    let service = world.store.service();
+    let mut store = service.lock().await;
+    let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
+    let bytes = store
+        .get_metadata(GetMetadataRequest { key: key.clone() })
+        .unwrap()
+        .value;
+    let mut batch = decode_batch(&bytes, EXPERIMENT_ID, 0).unwrap();
+    let retained = batch
+        .summary
+        .as_ref()
+        .unwrap()
+        .slots
+        .iter()
+        .find_map(|s| {
+            if let SealedSlot::Retained(r) = s {
+                Some(*r)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let row = store
+        .get_node(GetNodeRequest {
+            experiment_id: EXPERIMENT_ID.into(),
+            node_id: retained.node,
+        })
+        .unwrap()
+        .node;
+    let mut attrs = decode_node_attrs(&row.attrs).unwrap();
+    attrs.synth.created_by_burst = None;
+    store
+        .update_nodes(UpdateNodesRequest {
+            experiment_id: EXPERIMENT_ID.into(),
+            updates: vec![NodeUpdate {
+                node_id: retained.node,
+                status: None,
+                progress_score: None,
+                novelty_score: None,
+                visit_count_delta: 0,
+                expand_count_delta: 0,
+                touch_visited: false,
+                attrs: Some(encode_node_attrs(&attrs).unwrap()),
+            }],
+        })
+        .unwrap();
+    let exported = export_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap();
+    let edge = exported
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Tree && e.to == Some(retained.node.get()))
+        .unwrap();
+    assert_eq!(
+        edge.label,
+        Some(LabelV1::Burst {
+            value: Hex32(*retained.burst.as_bytes())
+        })
+    );
+    // A sealed slot claims a committed leaf; silently omitting it loses a recorded transition.
+    batch.decisions = None;
+    batch.observations.clear();
+    batch.summary.as_mut().unwrap().slots = vec![SealedSlot::Retained(RetainedSlot {
+        node: NodeId::new(u64::MAX),
+        ..retained
+    })];
+    put(&mut store, key, postcard::to_allocvec(&batch).unwrap());
+    assert_eq!(
+        export_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap_err(),
+        LoopAnalysisError::Malformed("conflicting tree origin".into())
+    );
+    // The pre-existing analyzer's partial-store tolerance remains independent of export provenance.
+    assert!(load_graph(&*store, EXPERIMENT_ID, &hash, None).is_ok());
 }

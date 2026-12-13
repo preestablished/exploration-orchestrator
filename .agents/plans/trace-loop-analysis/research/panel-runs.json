@@ -1,0 +1,143 @@
+{
+  "generation_retries": 0,
+  "native_replacements": 0,
+  "refinement_source_splits": 2,
+  "runs": [
+    {
+      "phase": "proposal",
+      "directory": "proposals/pass-1",
+      "timeout_seconds": 1800,
+      "outer_deadline": "none; yielding background shell and polling",
+      "prompt_sha256": "47e2c59b854e4af2fa1e1a4b9d10264dbf9b6f64d3c2e84cd36432a0dd3f4eb8",
+      "seats": [
+        {
+          "seat": "opus",
+          "status": "complete",
+          "requested_model": "opus",
+          "reported_model": "claude-opus-5-5",
+          "duration_seconds": 152.5
+        },
+        {
+          "seat": "sol",
+          "status": "complete",
+          "requested_model": "gpt-6.1-sol",
+          "reported_model": null,
+          "duration_seconds": 94.23
+        },
+        {
+          "seat": "grok",
+          "status": "complete",
+          "requested_model": "grok-4.7",
+          "reported_model": "grok-4.7",
+          "duration_seconds": 267.71
+        }
+      ]
+    },
+    {
+      "phase": "bounded divergence",
+      "directory": "proposals/divergence-sol",
+      "timeout_seconds": 1800,
+      "outer_deadline": "none; yielding background shell and polling",
+      "prompt_sha256": "c68df8e21425fc3224b14433ea2e57e8e1341d33b01b8bf35dcbafbd0d07c169",
+      "seats": [
+        {
+          "seat": "sol",
+          "status": "complete",
+          "requested_model": "gpt-6.1-sol",
+          "reported_model": null,
+          "duration_seconds": 129.02
+        }
+      ]
+    },
+    {
+      "phase": "split refinement A",
+      "directory": "refinement/pass-1-a",
+      "timeout_seconds": 1800,
+      "outer_deadline": "none; yielding background shell and polling",
+      "prompt_sha256": "483a1233471a9076e9ba6b9852e622c5439d876e768a93adbb7d6889d838b1ca",
+      "seats": [
+        {
+          "seat": "opus",
+          "status": "complete",
+          "requested_model": "opus",
+          "reported_model": "claude-opus-5-5",
+          "duration_seconds": 146.6
+        },
+        {
+          "seat": "sol",
+          "status": "complete",
+          "requested_model": "gpt-6.1-sol",
+          "reported_model": null,
+          "duration_seconds": 92.84
+        },
+        {
+          "seat": "grok",
+          "status": "complete",
+          "requested_model": "grok-4.7",
+          "reported_model": "grok-4.7",
+          "duration_seconds": 792.18
+        }
+      ]
+    },
+    {
+      "phase": "split refinement B",
+      "directory": "refinement/pass-1-b",
+      "timeout_seconds": 1800,
+      "outer_deadline": "none; yielding background shell and polling",
+      "prompt_sha256": "ccf3883dba96a8597f18eec584838aef28ff8ce2598c55d807b2cfc79f12a52f",
+      "seats": [
+        {
+          "seat": "opus",
+          "status": "complete",
+          "requested_model": "opus",
+          "reported_model": "claude-opus-5-5",
+          "duration_seconds": 153.15
+        },
+        {
+          "seat": "sol",
+          "status": "complete",
+          "requested_model": "gpt-6.1-sol",
+          "reported_model": null,
+          "duration_seconds": 129.02
+        },
+        {
+          "seat": "grok",
+          "status": "complete",
+          "requested_model": "grok-4.7",
+          "reported_model": "grok-4.7",
+          "duration_seconds": 928.39
+        }
+      ]
+    },
+    {
+      "phase": "focused follow-up",
+      "directory": "refinement/focused",
+      "timeout_seconds": 1800,
+      "outer_deadline": "none; yielding background shell and polling",
+      "prompt_sha256": "512f7b221dda1c9622cdff1c9b17f72e2825e4a763f17152a432f6a40fb2f639",
+      "seats": [
+        {
+          "seat": "opus",
+          "status": "complete",
+          "requested_model": "opus",
+          "reported_model": "claude-opus-5-5",
+          "duration_seconds": 78.27
+        },
+        {
+          "seat": "sol",
+          "status": "complete",
+          "requested_model": "gpt-6.1-sol",
+          "reported_model": null,
+          "duration_seconds": 33.91
+        },
+        {
+          "seat": "grok",
+          "status": "complete",
+          "requested_model": "grok-4.7",
+          "reported_model": "grok-4.7",
+          "duration_seconds": 430.31
+        }
+      ]
+    }
+  ]
+}

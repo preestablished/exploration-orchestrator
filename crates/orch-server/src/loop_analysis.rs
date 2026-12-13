@@ -188,6 +188,34 @@ pub fn load_graph<S: SnapshotStoreClient>(
     config_hash: &[u8; 32],
     end_batch_exclusive: Option<u64>,
 ) -> Result<GraphInput, LoopAnalysisError> {
+    Ok(scan_store(store, experiment_id, config_hash, end_batch_exclusive)?.input)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TreeOrigin {
+    pub batch_seq: u64,
+    pub job_idx: u32,
+    pub burst: orch_clients::input_synth::BurstId,
+}
+struct ValidatedRows {
+    nodes: BTreeMap<NodeId, GraphNode>,
+    attrs: BTreeMap<NodeId, orch_driver::node_attrs::OrchNodeAttrsV1>,
+}
+pub(crate) struct StoreScan {
+    pub input: GraphInput,
+    pub rows: Vec<NodeMeta>,
+    pub origins: BTreeMap<NodeId, TreeOrigin>,
+    pub attrs: BTreeMap<NodeId, orch_driver::node_attrs::OrchNodeAttrsV1>,
+    pub provenance_conflict: bool,
+    pub duplicate_labels: BTreeMap<(u64, u32), orch_clients::input_synth::BurstId>,
+}
+
+pub(crate) fn scan_store<S: SnapshotStoreClient>(
+    store: &S,
+    experiment_id: &str,
+    config_hash: &[u8; 32],
+    end_batch_exclusive: Option<u64>,
+) -> Result<StoreScan, LoopAnalysisError> {
     let marker = read_metadata(store, MetadataKey::transition_format(experiment_id))?
         .ok_or(LoopAnalysisError::UnsupportedStore)?;
     decode_format(&marker, experiment_id).map_err(decode_error)?;
@@ -220,7 +248,7 @@ pub fn load_graph<S: SnapshotStoreClient>(
         .query_nodes(query)
         .map_err(LoopAnalysisError::Read)?
         .nodes;
-    let nodes = validate_tree(experiment_id, &rows)?;
+    let ValidatedRows { nodes, attrs } = validate_rows(experiment_id, &rows)?;
     let mut coverage = ScanCoverage {
         checkpoint_status: checkpoint.status,
         checkpoint_end_exclusive: checkpoint.batch_seq,
@@ -232,6 +260,9 @@ pub fn load_graph<S: SnapshotStoreClient>(
         unknown_tail: true,
     };
     let mut observations = Vec::new();
+    let mut origins = BTreeMap::new();
+    let mut provenance_conflict = false;
+    let mut duplicate_labels = BTreeMap::new();
     for seq in 0..end {
         let Some(bytes) = read_metadata(store, MetadataKey::transition_batch(experiment_id, seq))?
         else {
@@ -254,6 +285,58 @@ pub fn load_graph<S: SnapshotStoreClient>(
             coverage.sealed_batch_count += 1;
         } else {
             coverage.unsealed_batches.push(seq);
+        }
+        let mut record_origin = |node: NodeId,
+                                 hash: StateHash,
+                                 burst: orch_clients::input_synth::BurstId,
+                                 job: u32,
+                                 sealed: bool| {
+            if let Some(row) = nodes.get(&node) {
+                let attrs = &attrs[&node];
+                if row.parent != Some(batch.parent)
+                    || attrs.synth.state_hash != hash
+                    || attrs
+                        .synth
+                        .created_by_burst
+                        .as_ref()
+                        .is_some_and(|b| b.burst.burst_id != burst)
+                {
+                    provenance_conflict = true;
+                    return;
+                }
+                let origin = TreeOrigin {
+                    batch_seq: seq,
+                    job_idx: job,
+                    burst,
+                };
+                if origins
+                    .insert(node, origin)
+                    .is_some_and(|old| old != origin)
+                {
+                    provenance_conflict = true;
+                }
+            } else if sealed {
+                provenance_conflict = true;
+            }
+        };
+        if let Some(decisions) = &batch.decisions {
+            for (job, decision) in decisions.iter().enumerate() {
+                if let Some(d) = decision {
+                    if let Some(node) = d.commit.node_id {
+                        record_origin(node, d.hash, d.burst, job as u32, false);
+                    }
+                    if batch.observations.contains_key(&(job as u32)) {
+                        duplicate_labels.insert((seq, job as u32), d.burst);
+                    }
+                }
+            }
+        }
+        if let Some(summary) = &batch.summary {
+            for (job, slot) in summary.slots.iter().enumerate() {
+                if let crate::transition_log::SealedSlot::Retained(r) = slot {
+                    record_origin(r.node, r.hash, r.burst, job as u32, true);
+                }
+            }
         }
         for (job_idx, observation) in batch.observations {
             if let Some(matched) = observation.matched {
@@ -278,17 +361,21 @@ pub fn load_graph<S: SnapshotStoreClient>(
             });
         }
     }
-    Ok(GraphInput {
-        nodes: nodes.into_values().collect(),
-        observations,
-        coverage,
+    Ok(StoreScan {
+        input: GraphInput {
+            nodes: nodes.into_values().collect(),
+            observations,
+            coverage,
+        },
+        rows,
+        attrs,
+        origins,
+        provenance_conflict,
+        duplicate_labels,
     })
 }
 
-fn validate_tree(
-    experiment: &str,
-    rows: &[NodeMeta],
-) -> Result<BTreeMap<NodeId, GraphNode>, LoopAnalysisError> {
+fn validate_rows(experiment: &str, rows: &[NodeMeta]) -> Result<ValidatedRows, LoopAnalysisError> {
     let malformed = |message: &str| LoopAnalysisError::Malformed(message.to_owned());
     let mut depths = BTreeMap::new();
     for row in rows {
@@ -302,7 +389,9 @@ fn validate_tree(
     if depths.get(&NodeId::ROOT) != Some(&0) {
         return Err(malformed("missing root or invalid root depth"));
     }
-    rows.iter()
+    let mut attrs = BTreeMap::new();
+    let nodes = rows
+        .iter()
         .map(|row| {
             let valid = if row.node_id.is_root() {
                 row.parent_node_id.is_none()
@@ -315,20 +404,23 @@ fn validate_tree(
             if !valid {
                 return Err(malformed("invalid node parent or depth"));
             }
-            let attrs = decode_node_attrs(&row.attrs)
+            let decoded = decode_node_attrs(&row.attrs)
                 .map_err(|error| LoopAnalysisError::Malformed(error.to_string()))?;
+            let hash = decoded.synth.state_hash;
+            attrs.insert(row.node_id, decoded);
             Ok((
                 row.node_id,
                 GraphNode {
                     node_id: row.node_id,
                     parent: row.parent_node_id,
-                    state_hash: attrs.synth.state_hash,
+                    state_hash: hash,
                     status: row.status,
                     expand_count: row.expand_count,
                 },
             ))
         })
-        .collect()
+        .collect::<Result<BTreeMap<_, _>, LoopAnalysisError>>()?;
+    Ok(ValidatedRows { nodes, attrs })
 }
 
 /// Analyze loader-validated inputs or equivalent in-memory fixtures.
