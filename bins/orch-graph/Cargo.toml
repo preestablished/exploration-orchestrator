@@ -7,9 +7,9 @@ license.workspace = true
 [dependencies]
 orch-server = { path = "../../crates/orch-server" }
 orch-simstate = { path = "../../crates/orch-simstate" }
-serde_json.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 orch-clients = { path = "../../crates/orch-clients" }
 orch-core = { path = "../../crates/orch-core" }
 orch-checkpoint = { path = "../../crates/orch-checkpoint" }

@@ -87,6 +87,13 @@ fn torn_hook_from_env() -> Option<TornHook> {
     Some(TornHook { kind, nth, seen: 0 })
 }
 
+/// Decoded prefix and its absolute repair boundary.
+struct JournalScan {
+    records: Vec<JournalRecord>,
+    stats: LoadStats,
+    valid_end: u64,
+}
+
 /// Append-only journal over `<dir>/journal.v1`.
 pub struct Journal {
     file: File,
@@ -216,22 +223,27 @@ impl Journal {
             }
             Err(error) => return Err(error),
         };
-        if result.1.truncated_bytes > 0 {
-            file.set_len(result.2)?;
+        if result.stats.truncated_bytes > 0 {
+            file.set_len(result.valid_end)?;
             file.sync_data()?;
         }
-        Ok((result.0, result.1))
+        Ok((result.records, result.stats))
     }
 
     /// Inspect the intact prefix without creating, repairing or writing a file.
     /// `truncated_bytes` is the number of trailing bytes a resume would remove.
     pub fn load_readonly(dir: &Path) -> std::io::Result<(Vec<JournalRecord>, LoadStats)> {
-        let (records, stats, _) = Self::scan(&File::open(dir.join(JOURNAL_FILE))?)?;
-        Ok((records, stats))
+        let scan = Self::scan(&File::open(dir.join(JOURNAL_FILE))?)?;
+        Ok((scan.records, scan.stats))
     }
 
-    fn scan(mut file: &File) -> std::io::Result<(Vec<JournalRecord>, LoadStats, u64)> {
-        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid journal");
+    fn scan(mut file: &File) -> std::io::Result<JournalScan> {
+        let invalid = |offset| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid journal at byte {offset}"),
+            )
+        };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let mut records = Vec::new();
@@ -243,7 +255,7 @@ impl Journal {
                     offset = next;
                 }
                 FrameParse::Torn => break,
-                FrameParse::CorruptLen => return Err(invalid()),
+                FrameParse::CorruptLen => return Err(invalid(offset)),
                 FrameParse::Corrupt { next } => {
                     let mut probe = next;
                     while probe < bytes.len() {
@@ -251,7 +263,7 @@ impl Journal {
                             FrameParse::Ok { .. } | FrameParse::CorruptLen => {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
-                                    "mid-file corruption",
+                                    format!("mid-file corruption at byte {offset}"),
                                 ))
                             }
                             FrameParse::Corrupt { next } => probe = next,
@@ -277,7 +289,11 @@ impl Journal {
             frames: records.len() as u64,
             truncated_bytes: (bytes.len() - offset) as u64,
         };
-        Ok((records, stats, offset as u64))
+        Ok(JournalScan {
+            records,
+            stats,
+            valid_end: offset as u64,
+        })
     }
 }
 
@@ -290,7 +306,7 @@ enum FrameParse {
     Torn,
     /// Length field exceeds `MAX_FRAME_LEN`: unambiguous corruption (a torn
     /// tail keeps its true small length), so no following frame can be
-    /// recovered — load panics rather than truncating.
+    /// recovered — writable load panics; readonly inspection returns InvalidData.
     CorruptLen,
     /// Complete-length frame whose checksum or decode fails.
     Corrupt { next: usize },

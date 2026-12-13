@@ -496,16 +496,17 @@ impl PersistentServices {
             // A missing Applied frame means the crash landed between append
             // and apply — the re-invoked result is authoritative.
             if let Some(expected) = applied.get(&op_id) {
-                if readonly && digest != *expected {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "replay digest mismatch",
-                    ));
+                if digest != *expected {
+                    if readonly {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "replay digest mismatch",
+                        ));
+                    }
+                    panic!(
+                        "replay digest mismatch at op {op_id}: hidden nondeterminism in the fakes"
+                    );
                 }
-                assert_eq!(
-                    digest, *expected,
-                    "replay digest mismatch at op {op_id}: hidden nondeterminism in the fakes"
-                );
             }
             Ok(())
         };

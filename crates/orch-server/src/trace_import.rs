@@ -2,7 +2,31 @@
 pub use crate::graph_schema::TraceHashBasis;
 use crate::graph_schema::*;
 use serde::Deserialize;
-use std::{collections::BTreeMap, io::BufRead};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{self, BufRead},
+};
+
+#[derive(Debug)]
+pub enum TraceImportError {
+    Input(GraphError),
+    Io(io::Error),
+}
+impl From<GraphError> for TraceImportError {
+    fn from(error: GraphError) -> Self {
+        Self::Input(error)
+    }
+}
+impl fmt::Display for TraceImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(error) => error.fmt(f),
+            Self::Io(_) => f.write_str("trace I/O error"),
+        }
+    }
+}
+impl std::error::Error for TraceImportError {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
@@ -26,15 +50,22 @@ pub fn import_trace(
     reader: impl BufRead,
     basis: TraceHashBasis,
     collapse_runs: bool,
-) -> Result<ExplorationGraphV1, GraphError> {
+) -> Result<ExplorationGraphV1, TraceImportError> {
     let mut nodes: Vec<GraphNodeV1> = Vec::new();
     let mut edges = Vec::new();
     let mut frames = 0u64;
+    let mut run_start = 0u64;
     for line in reader.lines() {
         let fail = || error(&format!("trace line {}", frames.saturating_add(1)));
-        let line = line.map_err(|_| fail())?;
+        let line = line.map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                TraceImportError::Input(fail())
+            } else {
+                TraceImportError::Io(e)
+            }
+        })?;
         if !line.trim_start().starts_with('{') {
-            return Err(fail());
+            return Err(fail().into());
         }
         let row: Row = parse_strict(line.as_bytes()).map_err(|_| fail())?;
         if row.frame != frames
@@ -45,27 +76,24 @@ pub fn import_trace(
                 .chain(row.volatile.values())
                 .any(|v| !valid_value(v))
         {
-            return Err(fail());
+            return Err(fail().into());
         }
         let hash = match basis {
             TraceHashBasis::ProjHash => row.proj_hash,
             TraceHashBasis::FeatDigest => row.feat_digest,
             TraceHashBasis::WramDigest => row.wram_digest,
         };
-        if collapse_runs && nodes.last().is_some_and(|n| n.state_hash == hash) {
-            let n = nodes.last_mut().ok_or_else(fail)?;
+        if let Some(n) = nodes
+            .last_mut()
+            .filter(|n| collapse_runs && n.state_hash == hash)
+        {
             n.attrs.insert("frame_end".into(), Json::U64(frames));
-            let start = n.attrs["frame_start"].as_u64().ok_or_else(fail)?;
             n.attrs.insert(
                 "frame_count".into(),
-                Json::U64(
-                    frames
-                        .checked_sub(start)
-                        .and_then(|n| n.checked_add(1))
-                        .ok_or_else(fail)?,
-                ),
+                Json::U64((frames - run_start).checked_add(1).ok_or_else(fail)?),
             );
         } else {
+            run_start = frames;
             let id = u64::try_from(nodes.len()).map_err(|_| fail())?;
             let parent = id.checked_sub(1);
             let attrs = BTreeMap::from([

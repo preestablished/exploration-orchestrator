@@ -4,7 +4,6 @@ use crate::{
     loop_analysis::{scan_store, LoopAnalysisError},
 };
 use orch_clients::snapshot_store::SnapshotStoreClient;
-use orch_driver::node_attrs::decode_node_attrs;
 use std::collections::BTreeMap;
 pub fn export_graph<S: SnapshotStoreClient>(
     store: &S,
@@ -21,8 +20,7 @@ pub fn export_graph<S: SnapshotStoreClient>(
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     for row in scan.rows {
-        let a = decode_node_attrs(&row.attrs)
-            .map_err(|_| LoopAnalysisError::Malformed("node attrs".into()))?;
+        let a = &scan.attrs[&row.node_id];
         let mut attrs = BTreeMap::from([
             (
                 "frame_counter".into(),
@@ -31,8 +29,8 @@ pub fn export_graph<S: SnapshotStoreClient>(
             ("cell_key".into(), Json::U64(a.synth.cell_key.get())),
             ("goal".into(), Json::Bool(a.goal)),
         ]);
-        if let Some(reason) = a.prune_reason {
-            attrs.insert("prune_reason".into(), Json::String(reason));
+        if let Some(reason) = &a.prune_reason {
+            attrs.insert("prune_reason".into(), Json::String(reason.clone()));
         }
         let hash = Hex32(a.synth.state_hash.0);
         if let Some(parent) = row.parent_node_id {
@@ -44,15 +42,15 @@ pub fn export_graph<S: SnapshotStoreClient>(
                 state_hash: hash,
                 label: origin
                     .map(|o| LabelV1::Burst {
-                        value: Hex32(*o.2.as_bytes()),
+                        value: Hex32(*o.burst.as_bytes()),
                     })
                     .or_else(|| {
-                        a.synth.created_by_burst.map(|b| LabelV1::Burst {
+                        a.synth.created_by_burst.as_ref().map(|b| LabelV1::Burst {
                             value: Hex32(*b.burst.burst_id.as_bytes()),
                         })
                     }),
-                batch_seq: origin.map(|k| k.0),
-                job_idx: origin.map(|k| k.1),
+                batch_seq: origin.map(|k| k.batch_seq),
+                job_idx: origin.map(|k| k.job_idx),
                 saw_unresolved: false,
             });
         }

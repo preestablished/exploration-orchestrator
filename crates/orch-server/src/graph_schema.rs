@@ -95,7 +95,10 @@ impl Json {
 }
 pub fn parse_strict<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, GraphError> {
     let value: Json = serde_json::from_slice(bytes).map_err(|_| error("JSON object"))?;
-    serde_json::from_slice(&serde_json::to_vec(&value).map_err(|_| error("JSON object"))?)
+    decode_fields(value)
+}
+fn decode_fields<T: serde::de::DeserializeOwned>(value: Json) -> Result<T, GraphError> {
+    serde_json::from_value(serde_json::to_value(value).map_err(|_| error("document fields"))?)
         .map_err(|_| error("document fields"))
 }
 
@@ -147,29 +150,28 @@ impl<'de> Deserialize<'de> for Hex32 {
     }
 }
 
-macro_rules! enum_codec {
- ($name:ident,$original:ident,[$($variant:ident),*])=>{
- #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
- #[serde(rename_all="snake_case")]
- pub enum $name {$($variant),*}
- impl From<$original> for $name {fn from(v:$original)->Self{match v {$($original::$variant=>Self::$variant),*}}}
- impl From<$name> for $original {fn from(v:$name)->Self{match v {$($name::$variant=>Self::$variant),*}}}
- }
+macro_rules! string_enum {
+    ($name:ident,[$($variant:ident => $wire:literal),* $(,)?]) => {
+        #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+        #[serde(try_from="String")]
+        pub enum $name {$(#[serde(rename=$wire)] $variant),*}
+        impl TryFrom<String> for $name {
+            type Error=GraphError;
+            fn try_from(value:String)->Result<Self,Self::Error> {
+                match value.as_str() {$($wire=>Ok(Self::$variant),)* _=>Err(error("enum value"))}
+            }
+        }
+    }
 }
-enum_codec!(StatusV1, NodeStatus, [Frontier, Expanded, Pruned, Goal]);
-enum_codec!(
-    CheckpointV1,
-    ExperimentState,
-    [
-        Pending,
-        Running,
-        Paused,
-        Stopped,
-        GoalReached,
-        BudgetExhausted,
-        Failed
-    ]
-);
+macro_rules! enum_codec {
+    ($name:ident,$original:ident,[$($variant:ident => $wire:literal),* $(,)?]) => {
+        string_enum!($name,[$($variant=>$wire),*]);
+        impl From<$original> for $name {fn from(v:$original)->Self {match v {$($original::$variant=>Self::$variant),*}}}
+        impl From<$name> for $original {fn from(v:$name)->Self {match v {$($name::$variant=>Self::$variant),*}}}
+    }
+}
+enum_codec!(StatusV1,NodeStatus,[Frontier=>"frontier",Expanded=>"expanded",Pruned=>"pruned",Goal=>"goal"]);
+enum_codec!(CheckpointV1,ExperimentState,[Pending=>"pending",Running=>"running",Paused=>"paused",Stopped=>"stopped",GoalReached=>"goal_reached",BudgetExhausted=>"budget_exhausted",Failed=>"failed"]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageV1 {
@@ -212,13 +214,7 @@ impl CoverageV1 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TraceHashBasis {
-    ProjHash,
-    FeatDigest,
-    WramDigest,
-}
+string_enum!(TraceHashBasis,[ProjHash=>"proj_hash",FeatDigest=>"feat_digest",WramDigest=>"wram_digest"]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GraphSourceV1 {
@@ -258,12 +254,7 @@ pub enum LabelV1 {
     Burst { value: Hex32 },
     Choice { value: String },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EdgeKind {
-    Tree,
-    Duplicate,
-}
+string_enum!(EdgeKind,[Tree=>"tree",Duplicate=>"duplicate"]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphEdgeV1 {
@@ -301,28 +292,48 @@ pub struct ExplorationGraphV1 {
     #[serde(deserialize_with = "required_option")]
     pub selection_log: Option<Vec<SelectionRecordV1>>,
 }
+struct CheckedGraph<'a> {
+    nodes: BTreeMap<u64, &'a GraphNodeV1>,
+    // Tree jobs participate in uniqueness but carry no duplicate observation.
+    jobs: BTreeMap<(u64, u32), Option<GraphObservation>>,
+    coverage: ScanCoverage,
+}
 impl ExplorationGraphV1 {
     pub fn parse(bytes: &[u8]) -> Result<Self, GraphError> {
-        let value: Json = parse_strict(bytes)?;
+        #[derive(Deserialize)]
+        struct Envelope {
+            schema: String,
+            schema_version: u64,
+        }
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(error("schema envelope"));
+        }
+        // Inspect the version without applying v1 payload restrictions.
+        let envelope: Envelope =
+            serde_json::from_slice(bytes).map_err(|_| error("schema envelope"))?;
+        if envelope.schema != "exploration-graph" || envelope.schema_version != 1 {
+            return Err(error("schema version"));
+        }
+        let value: Json = serde_json::from_slice(bytes).map_err(|_| error("JSON object"))?;
         let Json::Object(ref m) = value else {
             return Err(error("schema envelope"));
         };
-        if m.get("schema_version").and_then(Json::as_u64) != Some(1)
-            || m.get("schema") != Some(&Json::String("exploration-graph".into()))
-        {
-            return Err(error("schema version"));
-        }
-        let object_rows = |value: Option<&Json>| matches!(value, Some(Json::Array(rows)) if rows.iter().all(|row| matches!(row, Json::Object(_))));
-        if !matches!(m.get("coverage"), Some(Json::Object(_)))
-            || !object_rows(m.get("nodes"))
-            || !object_rows(m.get("edges"))
+        let object_rows = |value: Option<&Json>, has_label: bool| {
+            matches!(value, Some(Json::Array(rows)) if rows.iter().all(|row| match row {
+                Json::Object(fields) => !has_label || matches!(fields.get("label"),Some(Json::Null | Json::Object(_))),
+                _ => false,
+            }))
+        };
+        if !matches!(m.get("source"), Some(Json::Object(_)))
+            || !matches!(m.get("coverage"), Some(Json::Object(_)))
+            || !object_rows(m.get("nodes"), false)
+            || !object_rows(m.get("edges"), true)
             || !(matches!(m.get("selection_log"), Some(Json::Null))
-                || object_rows(m.get("selection_log")))
+                || object_rows(m.get("selection_log"), true))
         {
             return Err(error("document object shape"));
         }
-        let mut graph: Self =
-            parse_strict(&serde_json::to_vec(&value).map_err(|_| error("schema envelope"))?)?;
+        let mut graph: Self = decode_fields(value)?;
         graph.canonicalize();
         graph.validate()?;
         Ok(graph)
@@ -346,9 +357,27 @@ impl ExplorationGraphV1 {
         Ok(b)
     }
     pub fn validate(&self) -> Result<(), GraphError> {
-        self.to_graph_input().map(|_| ())
+        self.checked().map(|_| ())
     }
     pub fn to_graph_input(&self) -> Result<GraphInput, GraphError> {
+        let checked = self.checked()?;
+        Ok(GraphInput {
+            nodes: checked
+                .nodes
+                .values()
+                .map(|n| GraphNode {
+                    node_id: NodeId(n.id),
+                    parent: n.parent.map(NodeId),
+                    state_hash: StateHash(n.state_hash.0),
+                    status: n.status.into(),
+                    expand_count: n.expand_count,
+                })
+                .collect(),
+            observations: checked.jobs.into_values().flatten().collect(),
+            coverage: checked.coverage,
+        })
+    }
+    fn checked(&self) -> Result<CheckedGraph<'_>, GraphError> {
         if self.schema != "exploration-graph" || self.schema_version != 1 {
             return Err(error("schema version"));
         }
@@ -402,8 +431,7 @@ impl ExplorationGraphV1 {
         }
         let missing: BTreeSet<_> = c.missing_batches.iter().copied().collect();
         let mut trees = BTreeSet::new();
-        let mut jobs = BTreeSet::new();
-        let mut observations = BTreeMap::new();
+        let mut jobs = BTreeMap::new();
         for e in &self.edges {
             if !nodes.contains_key(&e.from)
                 || e.batch_seq.is_some() != e.job_idx.is_some()
@@ -417,32 +445,35 @@ impl ExplorationGraphV1 {
                     return Err(error("edge target hash"));
                 }
             }
-            match e.kind {
+            let observation = match e.kind {
                 EdgeKind::Tree => {
                     let to = e.to.ok_or_else(|| error("tree target"))?;
                     if nodes[&to].parent != Some(e.from) || e.saw_unresolved || !trees.insert(to) {
                         return Err(error("tree edge"));
                     }
+                    None
                 }
                 EdgeKind::Duplicate => {
                     let key = (
                         e.batch_seq.ok_or_else(|| error("duplicate provenance"))?,
                         e.job_idx.ok_or_else(|| error("duplicate provenance"))?,
                     );
-                    if !jobs.insert(key) || e.to.is_none() && !e.saw_unresolved {
+                    if e.to.is_none() && !e.saw_unresolved {
                         return Err(error("duplicate observation"));
                     }
-                    observations.insert(
-                        key,
-                        GraphObservation {
-                            batch_seq: key.0,
-                            job_idx: key.1,
-                            parent: NodeId(e.from),
-                            matched: e.to.map(NodeId),
-                            state_hash: StateHash(e.state_hash.0),
-                            saw_unresolved: e.saw_unresolved,
-                        },
-                    );
+                    Some(GraphObservation {
+                        batch_seq: key.0,
+                        job_idx: key.1,
+                        parent: NodeId(e.from),
+                        matched: e.to.map(NodeId),
+                        state_hash: StateHash(e.state_hash.0),
+                        saw_unresolved: e.saw_unresolved,
+                    })
+                }
+            };
+            if let (Some(batch), Some(job)) = (e.batch_seq, e.job_idx) {
+                if jobs.insert((batch, job), observation).is_some() {
+                    return Err(error("duplicate job provenance"));
                 }
             }
         }
@@ -522,18 +553,9 @@ impl ExplorationGraphV1 {
                 }
             }
         }
-        Ok(GraphInput {
-            nodes: nodes
-                .values()
-                .map(|n| GraphNode {
-                    node_id: NodeId(n.id),
-                    parent: n.parent.map(NodeId),
-                    state_hash: StateHash(n.state_hash.0),
-                    status: n.status.into(),
-                    expand_count: n.expand_count,
-                })
-                .collect(),
-            observations: observations.into_values().collect(),
+        Ok(CheckedGraph {
+            nodes,
+            jobs,
             coverage: c.checked()?,
         })
     }

@@ -81,7 +81,8 @@ node_row_count, unknown_tail. Checkpoint statuses are pending, running, paused,
 stopped, goal_reached, budget_exhausted, failed. Batch lists are ascending,
 unique, disjoint and below the end bound. The sum of sealed count and the two
 list lengths equals that bound. End cannot precede the checkpoint bound.
-No observation references a missing batch. Store unknown_tail remains true
+No observation references a missing batch. A batch/job provenance key belongs
+to at most one edge across tree and duplicate records. Store unknown_tail remains true
 because the checkpoint does not independently establish an end to all recorded
 batches. Possible-input coverage is separate: budgets, pruning and untried
 actions can hide exits even when all recorded batches were scanned.

@@ -26,17 +26,15 @@ use orch_server::loop_analysis::{
 };
 use support::{config_hash, runner_config, sources, FakeWorld, SharedSink, EXPERIMENT_ID};
 
-async fn graph(world: &FakeWorld, cfg: &RunnerConfig, bound: Option<u64>) -> GraphInput {
-    let store = world.store.service();
-    let store = store.lock().await;
-    let input = load_graph(&*store, &cfg.experiment_id, &cfg.config_hash, bound).unwrap();
-    let exported = orch_server::graph_export::export_graph(
-        &*store,
-        &cfg.experiment_id,
-        &cfg.config_hash,
-        bound,
-    )
-    .unwrap();
+fn roundtrip(
+    store: &impl SnapshotStoreClient,
+    cfg: &RunnerConfig,
+    bound: Option<u64>,
+) -> GraphInput {
+    let input = load_graph(store, &cfg.experiment_id, &cfg.config_hash, bound).unwrap();
+    let exported =
+        orch_server::graph_export::export_graph(store, &cfg.experiment_id, &cfg.config_hash, bound)
+            .unwrap();
     let decoded = orch_server::graph_schema::ExplorationGraphV1::parse(&exported.bytes().unwrap())
         .unwrap()
         .to_graph_input()
@@ -44,6 +42,11 @@ async fn graph(world: &FakeWorld, cfg: &RunnerConfig, bound: Option<u64>) -> Gra
     assert_eq!(input, decoded);
     assert_eq!(analyze(&input), analyze(&decoded));
     input
+}
+async fn graph(world: &FakeWorld, cfg: &RunnerConfig, bound: Option<u64>) -> GraphInput {
+    let store = world.store.service();
+    let store = store.lock().await;
+    roundtrip(&*store, cfg, bound)
 }
 
 fn fixture_config(k: u32, batches: u64) -> RunnerConfig {
@@ -812,21 +815,7 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
                 Some(orch_core::loop_signal::Unavailable::TerminalPartial)
             );
         }
-        let captured = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, Some(1)).unwrap();
-        let exported = orch_server::graph_export::export_graph(
-            &store.inner,
-            EXPERIMENT_ID,
-            &cfg.config_hash,
-            Some(1),
-        )
-        .unwrap();
-        let decoded =
-            orch_server::graph_schema::ExplorationGraphV1::parse(&exported.bytes().unwrap())
-                .unwrap()
-                .to_graph_input()
-                .unwrap();
-        assert_eq!(decoded, captured);
-        assert_eq!(analyze(&decoded), analyze(&captured));
+        let captured = roundtrip(&store.inner, &cfg, Some(1));
         let (missing, unsealed, sealed_count) = match capture {
             Capture::Missing => (vec![0], vec![], 0),
             Capture::Unsealed => (vec![], vec![0], 0),

@@ -4,7 +4,7 @@ use orch_server::{
     graph_export::export_graph,
     graph_schema::{ExplorationGraphV1, GraphError, Hex32, TraceHashBasis},
     report_json::LoopReportV1,
-    trace_import::import_trace,
+    trace_import::{import_trace, TraceImportError},
 };
 use std::{
     collections::BTreeMap,
@@ -30,13 +30,22 @@ fn runtime(_: impl std::fmt::Debug) -> Failure {
         category: "I/O or store input error".into(),
     }
 }
+impl From<TraceImportError> for Failure {
+    fn from(e: TraceImportError) -> Self {
+        match e {
+            TraceImportError::Input(e) => input(e.0),
+            TraceImportError::Io(e) => runtime(e),
+        }
+    }
+}
 impl From<GraphError> for Failure {
     fn from(e: GraphError) -> Self {
         input(e.0)
     }
 }
-fn help() {
-    println!("orch-graph export --state-dir <dir> --experiment <id> --config-hash <hex64> --out <graph.json> [--end-batch-exclusive <u64>]\norch-graph analyze <graph.json> [--out <report.json>]\norch-graph import-trace --rows <rows.jsonl> --out <graph.json> [--hash proj_hash|feat_digest|wram_digest] [--collapse-runs]\nExport requires a stopped/quiesced persisted simulation journal. Production store transport is not provided.\nTrace scan completeness does not establish possible-input coverage. Uncollapsed same-hash frames can witness staying; collapse runs to require departure and return for a cycle.");
+fn help() -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout,"orch-graph export --state-dir <dir> --experiment <id> --config-hash <hex64> --out <graph.json> [--end-batch-exclusive <u64>]\norch-graph analyze <graph.json> [--out <report.json>]\norch-graph import-trace --rows <rows.jsonl> --out <graph.json> [--hash proj_hash|feat_digest|wram_digest] [--collapse-runs]\nExport requires a stopped/quiesced persisted simulation journal. Production store transport is not provided.\nTrace scan completeness does not establish possible-input coverage. Uncollapsed same-hash frames can witness staying; collapse runs to require departure and return for a cycle.").and_then(|()| stdout.flush()).map_err(runtime)
 }
 fn text(value: &OsStr) -> Result<&str> {
     value.to_str().ok_or_else(|| input("invalid arguments"))
@@ -100,18 +109,6 @@ fn destination(out: &Path) -> Result<PathBuf> {
         .map_err(runtime)?
         .join(out.file_name().ok_or_else(|| input("invalid output"))?))
 }
-fn resolved_output(out: &Path) -> Result<PathBuf> {
-    if out.exists() {
-        return out.canonicalize().map_err(runtime);
-    }
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()
-        .map_err(runtime)?;
-    Ok(parent.join(out.file_name().ok_or_else(|| input("invalid output"))?))
-}
 fn aliases(a: &Path, b: &Path) -> bool {
     if let (Ok(a), Ok(b)) = (a.canonicalize(), b.canonicalize()) {
         if a == b {
@@ -136,18 +133,17 @@ fn reject_alias(out: &Path, input_path: &Path) -> Result<()> {
 }
 fn protect_store(out: &Path, dir: &Path) -> Result<()> {
     let root = dir.canonicalize().map_err(runtime)?;
-    // Also inspect the resolved parent: replacing a symlink within the source mutates its inventory.
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()
-        .map_err(runtime)?;
-    if parent.starts_with(&root) || resolved_output(out)?.starts_with(&root) {
+    // destination has already pinned the canonical parent. Check symlink targets too.
+    let parent = out.parent().ok_or_else(|| input("invalid output"))?;
+    if parent.starts_with(&root) || out.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
         return Err(input("output is inside source store"));
     }
     let mut dirs = vec![root];
     while let Some(dir) = dirs.pop() {
+        // Alternate mounts may give the same source directory a different canonical path.
+        if aliases(parent, &dir) {
+            return Err(input("output is inside source store"));
+        }
         for entry in fs::read_dir(dir).map_err(runtime)? {
             let entry = entry.map_err(runtime)?;
             let p = entry.path();
@@ -199,6 +195,11 @@ fn publish(out: &Path, bytes: &[u8]) -> Result<()> {
             attempt = attempt.checked_add(1).ok_or_else(|| runtime(()))?;
             continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp.dir, fs::Permissions::from_mode(0o700)).map_err(runtime)?;
+        }
         let path = temp.dir.join("rows.tmp");
         temp.file = Some(path.clone());
         let file = fs::OpenOptions::new()
@@ -228,8 +229,7 @@ fn run(args: &[OsString]) -> Result<()> {
                 .to_str()
                 .is_some_and(|a| ["--help", "-h"].contains(&a)))
     {
-        help();
-        return Ok(());
+        return help();
     }
     match command {
         "import-trace" => {
@@ -324,7 +324,7 @@ fn run(args: &[OsString]) -> Result<()> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Err(e) = run(&args) {
-        eprintln!("orch-graph: {}", e.category);
+        let _ = writeln!(io::stderr().lock(), "orch-graph: {}", e.category);
         std::process::exit(e.code);
     }
 }

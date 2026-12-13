@@ -316,3 +316,65 @@ fn non_unicode_filesystem_operands_are_supported() {
     assert!(result.stderr.is_empty());
     assert!(serde_json::from_slice::<serde_json::Value>(&result.stdout).is_ok());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn help_io_failures_do_not_panic() {
+    let result = Command::new(env!("CARGO_BIN_EXE_orch-graph"))
+        .arg("--help")
+        .stdout(fs::File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"orch-graph: I/O or store input error\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_staging_works_with_a_restrictive_umask() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = dir.path().join("empty.rows");
+    let out = dir.path().join("graph.json");
+    fs::write(&rows, b"").unwrap();
+    let result = Command::new("sh")
+        .args(["-c", r#"umask 0100; exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_orch-graph"))
+        .args(["import-trace", "--rows"])
+        .arg(rows)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(ExplorationGraphV1::parse(&fs::read(out).unwrap()).is_ok());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reader_and_diagnostic_io_failures_keep_exit_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("graph.json");
+    let result = Command::new(env!("CARGO_BIN_EXE_orch-graph"))
+        .args(["import-trace", "--rows"])
+        .arg(dir.path())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"orch-graph: I/O or store input error\n");
+    assert!(!out.exists());
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_orch-graph"))
+        .arg("--help")
+        .stdout(full.try_clone().unwrap())
+        .stderr(full)
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(1));
+}

@@ -108,7 +108,7 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root.clone()
     };
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[root.clone(), row_a, row_b]),
+        validate_rows(EXPERIMENT_ID, &[root.clone(), row_a, row_b]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed(
             "invalid node parent or depth".into()
         ))
@@ -118,13 +118,13 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root.clone()
     };
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[root.clone(), second_root]),
+        validate_rows(EXPERIMENT_ID, &[root.clone(), second_root]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed(
             "invalid node parent or depth".into()
         ))
     );
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[root.clone(), root.clone()]),
+        validate_rows(EXPERIMENT_ID, &[root.clone(), root.clone()]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed("duplicate node ID".into()))
     );
     let wrong_experiment = NodeMeta {
@@ -132,7 +132,7 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root.clone()
     };
     assert_eq!(
-        validate_tree(EXPERIMENT_ID, &[wrong_experiment]),
+        validate_rows(EXPERIMENT_ID, &[wrong_experiment]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Scope)
     );
     let bad_attrs = NodeMeta {
@@ -140,7 +140,7 @@ async fn rejects_disconnected_cycle_second_root_duplicate_id_and_scope_errors() 
         ..root
     };
     assert!(matches!(
-        validate_tree(EXPERIMENT_ID, &[bad_attrs]),
+        validate_rows(EXPERIMENT_ID, &[bad_attrs]).map(|tree| tree.nodes),
         Err(LoopAnalysisError::Malformed(_))
     ));
 }

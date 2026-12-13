@@ -126,7 +126,7 @@ fn strict_rows_reject_gaps_duplicate_keys_and_bad_values() {
     ];
     for text in bads {
         let e = import_trace(text.as_bytes(), TraceHashBasis::ProjHash, false).unwrap_err();
-        assert!(e.0.contains("line "));
+        assert!(e.to_string().contains("line "));
     }
     assert!(import_trace(line.as_bytes(), TraceHashBasis::ProjHash, false).is_ok());
 }
@@ -176,4 +176,30 @@ fn frame_rows_require_named_object_fields() {
     let hash = "00".repeat(32);
     let row = serde_json::to_vec(&serde_json::json!([0, hash, hash, hash, {}, {}])).unwrap();
     assert!(import_trace(row.as_slice(), TraceHashBasis::ProjHash, false).is_err());
+}
+
+#[test]
+fn reader_io_errors_are_distinct_from_invalid_text() {
+    use std::io::{self, BufRead, Read};
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::Other.into())
+        }
+    }
+    impl BufRead for Broken {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Err(io::ErrorKind::Other.into())
+        }
+        fn consume(&mut self, _: usize) {}
+    }
+    use orch_server::trace_import::TraceImportError;
+    assert!(matches!(
+        import_trace(Broken, TraceHashBasis::ProjHash, false),
+        Err(TraceImportError::Io(_))
+    ));
+    assert!(matches!(
+        import_trace(b"\xff\n".as_slice(), TraceHashBasis::ProjHash, false),
+        Err(TraceImportError::Input(_))
+    ));
 }

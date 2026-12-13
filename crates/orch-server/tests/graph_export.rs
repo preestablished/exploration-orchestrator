@@ -3,7 +3,8 @@
 mod loop_fixture;
 mod support;
 use loop_fixture::{ScriptedScorer, Verdict};
-use orch_core::types::OnGoal;
+use orch_clients::snapshot_store::{GetNodeRequest, SnapshotStoreClient};
+use orch_core::types::{NodeId, OnGoal};
 use orch_fakes::grid::GridWorld;
 use orch_sched::ports::SyncAdapter;
 use orch_server::{
@@ -74,6 +75,20 @@ async fn runner_store_roundtrip_preserves_every_fact_and_provenance() {
             assert_eq!(original, roundtrip);
             assert_eq!(analyze(&original), analyze(&roundtrip));
             assert!(graph.nodes.iter().all(|n| n.snapshot_ref.is_some()));
+            for node in &graph.nodes {
+                let original = store
+                    .get_node(GetNodeRequest {
+                        experiment_id: cfg.experiment_id.clone(),
+                        node_id: NodeId(node.id),
+                    })
+                    .unwrap()
+                    .node;
+                assert_eq!(node.snapshot_ref, Some(Hex32(original.snapshot_ref.0)));
+                assert_eq!(
+                    node.input_log_ref,
+                    original.input_log_id.map(|id| Hex32(*id.as_bytes()))
+                );
+            }
             let root = graph.nodes.iter().find(|n| n.id == 0).unwrap();
             let returned = graph
                 .edges
@@ -185,8 +200,11 @@ fn checked_conversion_rejects_malformed_documents() {
     let mut x = base.clone();
     x["edges"].as_array_mut().unwrap().remove(0);
     push(x);
-    for x in variants {
-        assert!(ExplorationGraphV1::parse(&serde_json::to_vec(&x).unwrap()).is_err());
+    for (case, x) in variants.into_iter().enumerate() {
+        assert!(
+            ExplorationGraphV1::parse(&serde_json::to_vec(&x).unwrap()).is_err(),
+            "malformed case {case}: {x}"
+        );
     }
     for text in [
         r#"{"schema_version":1,"schema_version":1}"#,
@@ -291,5 +309,62 @@ fn nesting_bound_applies_to_container_leaves_and_selection_records() {
         } else {
             assert!(graph.bytes().is_err());
         }
+    }
+}
+
+#[test]
+fn version_gate_precedes_payload_rules_and_job_keys_are_unambiguous() {
+    let future = br#"{"schema":"exploration-graph","schema_version":2,"future":1.5}"#;
+    assert_eq!(
+        ExplorationGraphV1::parse(future).unwrap_err().0,
+        "invalid schema version"
+    );
+    let mut graph: Value =
+        serde_json::from_slice(include_bytes!("fixtures/graph-v1/corridor.json")).unwrap();
+    graph["edges"][1]["batch_seq"] = json!(0);
+    graph["edges"][1]["job_idx"] = json!(0);
+    assert_eq!(
+        ExplorationGraphV1::parse(&serde_json::to_vec(&graph).unwrap())
+            .unwrap_err()
+            .0,
+        "invalid duplicate job provenance"
+    );
+}
+
+#[test]
+fn enum_records_require_named_objects_too() {
+    let base: Value =
+        serde_json::from_slice(include_bytes!("fixtures/graph-v1/corridor.json")).unwrap();
+    let mut source = base.clone();
+    source["source"] = json!([
+        "store",
+        base["source"]["experiment_id"],
+        base["source"]["config_hash"]
+    ]);
+    let mut edge = base.clone();
+    edge["edges"][0]["label"] = json!(["choice", "synthetic"]);
+    let mut selection = base;
+    selection["selection_log"] =
+        json!([{ "seq":0,"node_id":0,"label":["choice","synthetic"],"attrs":{} }]);
+    for graph in [source, edge, selection] {
+        assert!(ExplorationGraphV1::parse(&serde_json::to_vec(&graph).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn enum_codecs_accept_only_strings() {
+    let base: Value =
+        serde_json::from_slice(include_bytes!("fixtures/graph-v1/corridor.json")).unwrap();
+    let mut status = base.clone();
+    status["nodes"][0]["status"] = json!({"frontier":null});
+    let mut checkpoint = base.clone();
+    checkpoint["coverage"]["checkpoint_status"] = json!({"stopped":null});
+    let mut edge = base;
+    edge["edges"][0]["kind"] = json!({"tree":null});
+    let mut basis: Value =
+        serde_json::from_slice(include_bytes!("fixtures/graph-v1/stay.json")).unwrap();
+    basis["source"]["hash_basis"] = json!({"proj_hash":null});
+    for graph in [status, checkpoint, edge, basis] {
+        assert!(ExplorationGraphV1::parse(&serde_json::to_vec(&graph).unwrap()).is_err());
     }
 }
