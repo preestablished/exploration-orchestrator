@@ -3,12 +3,12 @@
 use orch_server::{
     graph_export::export_graph,
     graph_schema::{ExplorationGraphV1, GraphError, Hex32, TraceHashBasis},
-    loop_analysis::analyze,
     report_json::LoopReportV1,
     trace_import::import_trace,
 };
 use std::{
     collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
@@ -38,34 +38,67 @@ impl From<GraphError> for Failure {
 fn help() {
     println!("orch-graph export --state-dir <dir> --experiment <id> --config-hash <hex64> --out <graph.json> [--end-batch-exclusive <u64>]\norch-graph analyze <graph.json> [--out <report.json>]\norch-graph import-trace --rows <rows.jsonl> --out <graph.json> [--hash proj_hash|feat_digest|wram_digest] [--collapse-runs]\nExport requires a stopped/quiesced persisted simulation journal. Production store transport is not provided.\nTrace scan completeness does not establish possible-input coverage. Uncollapsed same-hash frames can witness staying; collapse runs to require departure and return for a cycle.");
 }
+fn text(value: &OsStr) -> Result<&str> {
+    value.to_str().ok_or_else(|| input("invalid arguments"))
+}
 fn flags<'a>(
-    args: &'a [String],
+    args: &'a [OsString],
     allowed: &[&str],
     boolean: &[&str],
-) -> Result<BTreeMap<&'a str, &'a str>> {
+) -> Result<BTreeMap<&'a str, &'a OsStr>> {
     let mut result = BTreeMap::new();
     let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        if !allowed.contains(&flag.as_str()) {
+    while let Some(arg) = it.next() {
+        let flag = text(arg)?;
+        if !allowed.contains(&flag) {
             return Err(input("invalid arguments"));
         }
-        let value = if boolean.contains(&flag.as_str()) {
-            ""
+        let value = if boolean.contains(&flag) {
+            OsStr::new("")
         } else {
             it.next()
-                .filter(|v| !v.starts_with("--"))
+                .map(|v| v.as_os_str())
+                .filter(|v| !v.as_encoded_bytes().starts_with(b"--"))
                 .ok_or_else(|| input("missing argument value"))?
         };
-        if result.insert(flag.as_str(), value).is_some() {
+        if result.insert(flag, value).is_some() {
             return Err(input("repeated argument"));
         }
     }
     Ok(result)
 }
-fn required<'a>(m: &BTreeMap<&str, &'a str>, key: &str) -> Result<&'a str> {
+fn required<'a>(m: &BTreeMap<&str, &'a OsStr>, key: &str) -> Result<&'a OsStr> {
     m.get(key)
         .copied()
         .ok_or_else(|| input("missing required argument"))
+}
+fn destination(out: &Path) -> Result<PathBuf> {
+    let spelling = out.as_os_str().as_encoded_bytes();
+    if spelling.ends_with(b"/") || spelling.ends_with(b"/.") {
+        return Err(input("invalid output"));
+    }
+    #[cfg(windows)]
+    if spelling.ends_with(b"\\") || spelling.ends_with(b"\\.") {
+        return Err(input("invalid output"));
+    }
+    match fs::metadata(out) {
+        Ok(m) if !m.is_file() => return Err(input("invalid output")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(out).is_ok() {
+                return Err(input("invalid output"));
+            }
+        }
+        Err(e) => return Err(runtime(e)),
+    }
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent
+        .canonicalize()
+        .map_err(runtime)?
+        .join(out.file_name().ok_or_else(|| input("invalid output"))?))
 }
 fn resolved_output(out: &Path) -> Result<PathBuf> {
     if out.exists() {
@@ -127,41 +160,78 @@ fn protect_store(out: &Path, dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-struct Temporary(PathBuf);
+struct Temporary {
+    dir: PathBuf,
+    file: Option<PathBuf>,
+}
 impl Drop for Temporary {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Some(path) = &self.file {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 fn publish(out: &Path, bytes: &[u8]) -> Result<()> {
     let mut attempt = 0u64;
-    let (temp, mut f) = loop {
-        let p = out.with_file_name(format!(".orch-graph-{}-{attempt}.tmp", std::process::id()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(f) => break (Temporary(p), f),
+    let (mut temp, mut f) = loop {
+        let dir = out.with_file_name(format!(
+            ".orch-graph-stage-{}-{attempt}",
+            std::process::id()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                attempt = attempt.checked_add(1).ok_or_else(|| runtime(()))?
+                attempt = attempt.checked_add(1).ok_or_else(|| runtime(()))?;
+                continue;
             }
             Err(e) => return Err(runtime(e)),
         }
+        let mut temp = Temporary { dir, file: None };
+        // A filesystem may equate distinct spellings. Rows stay in a separate namespace.
+        if out.is_dir() {
+            attempt = attempt.checked_add(1).ok_or_else(|| runtime(()))?;
+            continue;
+        }
+        let path = temp.dir.join("rows.tmp");
+        temp.file = Some(path.clone());
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(runtime)?;
+        break (temp, file);
     };
     f.write_all(bytes)
         .and_then(|()| f.flush())
         .and_then(|()| f.sync_all())
         .map_err(runtime)?;
-    fs::rename(&temp.0, out).map_err(runtime)
+    fs::rename(temp.file.as_ref().expect("temporary is armed"), out).map_err(runtime)?;
+    temp.file = None;
+    Ok(())
 }
-fn run(args: &[String]) -> Result<()> {
+fn run(args: &[OsString]) -> Result<()> {
     let Some(command) = args.first() else {
         return Err(input("missing command"));
     };
-    if ["--help", "-h", "help"].contains(&command.as_str())
-        || args.get(1).is_some_and(|a| a == "--help")
+    let command = text(command)?;
+    if (args.len() == 1 && ["--help", "-h", "help"].contains(&command))
+        || (args.len() == 2
+            && ["export", "analyze", "import-trace"].contains(&command)
+            && args[1]
+                .to_str()
+                .is_some_and(|a| ["--help", "-h"].contains(&a)))
     {
         help();
         return Ok(());
     }
-    match command.as_str() {
+    match command {
         "import-trace" => {
             let f = flags(
                 &args[1..],
@@ -170,34 +240,45 @@ fn run(args: &[String]) -> Result<()> {
             )?;
             let rows = Path::new(required(&f, "--rows")?);
             let out = Path::new(required(&f, "--out")?);
-            reject_alias(out, rows)?;
-            let basis = match f.get("--hash").copied().unwrap_or("proj_hash") {
+            let basis = match f
+                .get("--hash")
+                .copied()
+                .map(text)
+                .transpose()?
+                .unwrap_or("proj_hash")
+            {
                 "proj_hash" => TraceHashBasis::ProjHash,
                 "feat_digest" => TraceHashBasis::FeatDigest,
                 "wram_digest" => TraceHashBasis::WramDigest,
                 _ => return Err(input("invalid hash basis")),
             };
+            let out = destination(out)?;
+            reject_alias(&out, rows)?;
             let graph = import_trace(
                 BufReader::new(fs::File::open(rows).map_err(runtime)?),
                 basis,
                 f.contains_key("--collapse-runs"),
             )?;
-            publish(out, &graph.bytes()?)
+            publish(&out, &graph.bytes()?)
         }
         "analyze" => {
-            let file = args
-                .get(1)
-                .filter(|s| !s.starts_with("--"))
-                .ok_or_else(|| input("missing graph"))?;
+            let file = Path::new(
+                args.get(1)
+                    .filter(|s| !s.as_encoded_bytes().starts_with(b"--"))
+                    .ok_or_else(|| input("missing graph"))?,
+            );
             let f = flags(&args[2..], &["--out"], &[])?;
-            if let Some(out) = f.get("--out") {
-                reject_alias(Path::new(out), Path::new(file))?;
+            let out = f
+                .get("--out")
+                .map(|p| destination(Path::new(p)))
+                .transpose()?;
+            if let Some(out) = &out {
+                reject_alias(out, Path::new(file))?;
             }
             let graph = ExplorationGraphV1::parse(&fs::read(file).map_err(runtime)?)?;
-            let report =
-                LoopReportV1::from_report(&graph, &analyze(&graph.to_graph_input()?))?.bytes()?;
-            if let Some(out) = f.get("--out") {
-                publish(Path::new(out), &report)
+            let report = LoopReportV1::from_graph(&graph)?.bytes()?;
+            if let Some(out) = &out {
+                publish(out, &report)
             } else {
                 io::stdout().lock().write_all(&report).map_err(runtime)
             }
@@ -216,14 +297,18 @@ fn run(args: &[String]) -> Result<()> {
             )?;
             let dir = Path::new(required(&f, "--state-dir")?);
             let out = Path::new(required(&f, "--out")?);
-            let experiment = required(&f, "--experiment")?;
-            let config = Hex32::parse(required(&f, "--config-hash")?)?;
+            let experiment = text(required(&f, "--experiment")?)?;
+            let config = Hex32::parse(text(required(&f, "--config-hash")?)?)?;
             let end = f
                 .get("--end-batch-exclusive")
-                .map(|s| s.parse())
-                .transpose()
-                .map_err(|_| input("invalid batch bound"))?;
-            protect_store(out, dir)?;
+                .map(|s| {
+                    text(s)?
+                        .parse::<u64>()
+                        .map_err(|_| input("invalid batch bound"))
+                })
+                .transpose()?;
+            let out = destination(out)?;
+            protect_store(&out, dir)?;
             let (world, stats) =
                 orch_simstate::world::PersistentServices::reload_readonly(dir).map_err(runtime)?;
             if stats.truncated_bytes != 0 {
@@ -231,14 +316,36 @@ fn run(args: &[String]) -> Result<()> {
             }
             let graph =
                 export_graph(world.store.inner(), experiment, &config.0, end).map_err(runtime)?;
-            publish(out, &graph.bytes()?)
+            publish(&out, &graph.bytes()?)
         }
         _ => Err(input("unknown command")),
     }
 }
 fn main() {
-    if let Err(e) = run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Err(e) = run(&args) {
         eprintln!("orch-graph: {}", e.category);
         std::process::exit(e.code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn temporary_destination_is_published_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir
+            .path()
+            .join(format!(".orch-graph-{}-0.tmp", std::process::id()));
+        assert!(publish(&out, b"complete\n").is_ok());
+        assert_eq!(fs::read(&out).unwrap(), b"complete\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let out = dir
+            .path()
+            .join(format!(".orch-graph-stage-{}-0", std::process::id()));
+        assert!(publish(&out, b"complete\n").is_ok());
+        assert_eq!(fs::read(&out).unwrap(), b"complete\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

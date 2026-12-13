@@ -813,6 +813,20 @@ async fn transition_write_outages_preserve_failure_checkpoints_and_confirmed_eve
             );
         }
         let captured = load_graph(&store.inner, EXPERIMENT_ID, &cfg.config_hash, Some(1)).unwrap();
+        let exported = orch_server::graph_export::export_graph(
+            &store.inner,
+            EXPERIMENT_ID,
+            &cfg.config_hash,
+            Some(1),
+        )
+        .unwrap();
+        let decoded =
+            orch_server::graph_schema::ExplorationGraphV1::parse(&exported.bytes().unwrap())
+                .unwrap()
+                .to_graph_input()
+                .unwrap();
+        assert_eq!(decoded, captured);
+        assert_eq!(analyze(&decoded), analyze(&captured));
         let (missing, unsealed, sealed_count) = match capture {
             Capture::Missing => (vec![0], vec![], 0),
             Capture::Unsealed => (vec![], vec![0], 0),

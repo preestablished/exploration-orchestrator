@@ -33,6 +33,9 @@ pub fn import_trace(
     for line in reader.lines() {
         let fail = || error(&format!("trace line {}", frames.saturating_add(1)));
         let line = line.map_err(|_| fail())?;
+        if !line.trim_start().starts_with('{') {
+            return Err(fail());
+        }
         let row: Row = parse_strict(line.as_bytes()).map_err(|_| fail())?;
         if row.frame != frames
             || row.stable.keys().any(|k| row.volatile.contains_key(k))

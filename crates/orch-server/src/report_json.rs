@@ -90,8 +90,8 @@ pub struct InterpretationV1 {
     pub collapse_runs: Option<bool>,
 }
 impl LoopReportV1 {
-    pub fn from_report(graph: &ExplorationGraphV1, r: &LoopReport) -> Result<Self, GraphError> {
-        graph.validate()?;
+    pub fn from_graph(graph: &ExplorationGraphV1) -> Result<Self, GraphError> {
+        let r = crate::loop_analysis::analyze(&graph.to_graph_input()?);
         let (boundary, collapse_runs, termination_reason) = match &graph.source {
             GraphSourceV1::Trace {
                 final_node,

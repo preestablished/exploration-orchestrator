@@ -81,8 +81,10 @@ node_row_count, unknown_tail. Checkpoint statuses are pending, running, paused,
 stopped, goal_reached, budget_exhausted, failed. Batch lists are ascending,
 unique, disjoint and below the end bound. The sum of sealed count and the two
 list lengths equals that bound. End cannot precede the checkpoint bound.
-No observation references a missing batch. Store unknown_tail remains true:
-budgets, pruning and untried actions can hide exits.
+No observation references a missing batch. Store unknown_tail remains true
+because the checkpoint does not independently establish an end to all recorded
+batches. Possible-input coverage is separate: budgets, pruning and untried
+actions can hide exits even when all recorded batches were scanned.
 
 Checked conversion requires unique IDs, root 0 at depth 0, parent existence
 and checked depth increments. These strictly decreasing parent depths rule out
@@ -157,8 +159,13 @@ by its unchanged coverage facts and possible-input caveats.
 Export/import write --out and keep stdout empty. Analyze prints one JSON line,
 or writes --out with empty stdout. Validation precedes temporary creation.
 Outputs aliasing inputs, source descendants, symlinked source parents and
-hard-linked source artifacts are rejected. Adjacent exclusive temporary files
-are flushed/synced before atomic rename and removed on ordinary failure; old
+hard-linked source artifacts are rejected. Adjacent exclusive staging files
+use adjacent private staging directories, are flushed/synced before atomic rename
+and are removed on ordinary failure; old
 outputs survive prepublication errors. Usage/schema/input errors exit 2;
 store/runtime/I/O errors exit 1. Diagnostics contain categories/locations,
 not input paths or snippets.
+
+Generic attribute values allow at most 120 nested value levels, including the
+leaf, so accepted output remains readable within the JSON parser limit.
+Inputs and the output parent directory must remain quiescent during each command.

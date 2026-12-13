@@ -99,6 +99,22 @@ pub fn parse_strict<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, G
         .map_err(|_| error("document fields"))
 }
 
+// Leave room for the graph envelope beneath serde_json's recursion limit.
+fn check_attrs(attrs: &BTreeMap<String, Json>) -> Result<(), GraphError> {
+    let mut pending: Vec<_> = attrs.values().map(|v| (v, 1usize)).collect();
+    while let Some((value, depth)) = pending.pop() {
+        if depth > 120 {
+            return Err(error("attribute nesting"));
+        }
+        match value {
+            Json::Array(a) => pending.extend(a.iter().map(|v| (v, depth + 1))),
+            Json::Object(m) => pending.extend(m.values().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Hex32(pub [u8; 32]);
 impl Hex32 {
@@ -296,6 +312,15 @@ impl ExplorationGraphV1 {
         {
             return Err(error("schema version"));
         }
+        let object_rows = |value: Option<&Json>| matches!(value, Some(Json::Array(rows)) if rows.iter().all(|row| matches!(row, Json::Object(_))));
+        if !matches!(m.get("coverage"), Some(Json::Object(_)))
+            || !object_rows(m.get("nodes"))
+            || !object_rows(m.get("edges"))
+            || !(matches!(m.get("selection_log"), Some(Json::Null))
+                || object_rows(m.get("selection_log")))
+        {
+            return Err(error("document object shape"));
+        }
         let mut graph: Self =
             parse_strict(&serde_json::to_vec(&value).map_err(|_| error("schema envelope"))?)?;
         graph.canonicalize();
@@ -329,6 +354,7 @@ impl ExplorationGraphV1 {
         }
         let mut nodes = BTreeMap::new();
         for n in &self.nodes {
+            check_attrs(&n.attrs)?;
             if nodes.insert(n.id, n).is_some() {
                 return Err(error("duplicate node ID"));
             }
@@ -426,6 +452,7 @@ impl ExplorationGraphV1 {
         if let Some(records) = &self.selection_log {
             let mut seqs = BTreeSet::new();
             for s in records {
+                check_attrs(&s.attrs)?;
                 if !nodes.contains_key(&s.node_id) || !seqs.insert(s.seq) {
                     return Err(error("selection record"));
                 }

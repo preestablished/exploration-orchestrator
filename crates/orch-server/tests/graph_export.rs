@@ -74,6 +74,17 @@ async fn runner_store_roundtrip_preserves_every_fact_and_provenance() {
             assert_eq!(original, roundtrip);
             assert_eq!(analyze(&original), analyze(&roundtrip));
             assert!(graph.nodes.iter().all(|n| n.snapshot_ref.is_some()));
+            let root = graph.nodes.iter().find(|n| n.id == 0).unwrap();
+            let returned = graph
+                .edges
+                .iter()
+                .find(|e| {
+                    e.kind == EdgeKind::Duplicate && e.batch_seq == Some(1) && e.job_idx == Some(0)
+                })
+                .unwrap();
+            assert_eq!(returned.to, Some(0));
+            assert_eq!(returned.state_hash, root.state_hash);
+            assert_ne!(returned.from, 0);
             assert!(graph
                 .nodes
                 .iter()
@@ -96,7 +107,7 @@ async fn runner_store_roundtrip_preserves_every_fact_and_provenance() {
             if bound.is_some() {
                 assert_eq!(graph.coverage.missing_batches, vec![2, 3]);
             }
-            let report = LoopReportV1::from_report(&graph, &analyze(&original)).unwrap();
+            let report = LoopReportV1::from_graph(&graph).unwrap();
             assert!(report.interpretation.termination_reason.is_none());
             assert!(report.interpretation.collapse_runs.is_none());
         }
@@ -119,14 +130,7 @@ fn schema_and_report_goldens() {
     assert_eq!(r.counts.resolved_keys, 1);
     assert_eq!(r.attractor_candidates.len(), 1);
     assert!(r.attractor_candidates[0].has_unresolved_outgoing);
-    let dto = LoopReportV1::from_report(&g, &r).unwrap();
-    if std::env::var_os("WRITE_SYNTHETIC_REPORT_GOLDEN").is_some() {
-        std::fs::write(
-            "tests/fixtures/graph-v1/corridor-report.json",
-            dto.bytes().unwrap(),
-        )
-        .unwrap();
-    }
+    let dto = LoopReportV1::from_graph(&g).unwrap();
     assert_eq!(
         dto.bytes().unwrap(),
         include_bytes!("fixtures/graph-v1/corridor-report.json")
@@ -169,7 +173,8 @@ fn checked_conversion_rejects_malformed_documents() {
     x["coverage"]["sealed_batch_count"] = json!(99);
     push(x);
     let mut x = base.clone();
-    x["coverage"]["missing_batches"] = json!([0]);
+    x["coverage"]["missing_batches"] = json!([1]);
+    x["coverage"]["sealed_batch_count"] = json!(1);
     push(x);
     let mut x = base.clone();
     x["nodes"][0]["attrs"] = json!({"float":1.1});
@@ -190,5 +195,101 @@ fn checked_conversion_rejects_malformed_documents() {
         r#"{"source":{"kind":"store","kind":"trace"}}"#,
     ] {
         assert!(parse_strict::<Json>(text.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn attribute_nesting_preserves_writer_reader_roundtrips() {
+    for depth in [119, 120, 121, 150] {
+        let mut graph = golden();
+        let mut value = Json::Null;
+        for _ in 1..depth {
+            value = Json::Array(vec![value]);
+        }
+        graph.nodes[0].attrs.insert("nested".into(), value);
+        if depth <= 120 {
+            let bytes = graph.bytes().unwrap();
+            assert_eq!(ExplorationGraphV1::parse(&bytes).unwrap(), graph);
+        } else {
+            assert!(graph.bytes().is_err());
+        }
+    }
+}
+
+#[test]
+fn schema_records_require_named_object_fields() {
+    let base: Value =
+        serde_json::from_slice(include_bytes!("fixtures/graph-v1/corridor.json")).unwrap();
+    let mut variants = Vec::new();
+    let mut g = base.clone();
+    let n = &g["nodes"][0];
+    g["nodes"][0] = json!([
+        n["id"],
+        n["parent"],
+        n["depth"],
+        n["state_hash"],
+        n["snapshot_ref"],
+        n["input_log_ref"],
+        n["status"],
+        n["expand_count"],
+        n["attrs"]
+    ]);
+    variants.push(g);
+    let mut g = base.clone();
+    let e = &g["edges"][0];
+    g["edges"][0] = json!([
+        e["kind"],
+        e["from"],
+        e["to"],
+        e["state_hash"],
+        e["label"],
+        e["batch_seq"],
+        e["job_idx"],
+        e["saw_unresolved"]
+    ]);
+    variants.push(g);
+    let mut g = base.clone();
+    let c = &g["coverage"];
+    g["coverage"] = json!([
+        c["checkpoint_status"],
+        c["checkpoint_end_exclusive"],
+        c["end_batch_exclusive"],
+        c["missing_batches"],
+        c["unsealed_batches"],
+        c["sealed_batch_count"],
+        c["node_row_count"],
+        c["unknown_tail"]
+    ]);
+    variants.push(g);
+    let mut g = base;
+    g["selection_log"] = json!([[0, 0, null, {}]]);
+    variants.push(g);
+    for graph in variants {
+        assert!(ExplorationGraphV1::parse(&serde_json::to_vec(&graph).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn nesting_bound_applies_to_container_leaves_and_selection_records() {
+    for depth in [120, 121] {
+        let mut value = Json::Array(vec![]);
+        for _ in 1..depth {
+            value = Json::Array(vec![value]);
+        }
+        let mut graph = golden();
+        graph.selection_log = Some(vec![SelectionRecordV1 {
+            seq: 0,
+            node_id: 0,
+            label: None,
+            attrs: std::collections::BTreeMap::from([("nested".into(), value)]),
+        }]);
+        if depth == 120 {
+            assert_eq!(
+                ExplorationGraphV1::parse(&graph.bytes().unwrap()).unwrap(),
+                graph
+            );
+        } else {
+            assert!(graph.bytes().is_err());
+        }
     }
 }

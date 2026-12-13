@@ -327,3 +327,85 @@ async fn scans_after_missing_keys_and_ignores_removed_wal() {
         })
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn export_requires_sealed_retained_rows_and_preserves_their_labels() {
+    use crate::graph_export::export_graph;
+    use crate::graph_schema::{EdgeKind, Hex32, LabelV1};
+    use crate::transition_log::{RetainedSlot, SealedSlot};
+    use orch_clients::snapshot_store::{NodeUpdate, UpdateNodesRequest};
+    use orch_driver::node_attrs::{decode_node_attrs, encode_node_attrs};
+    let (world, hash) = fixture().await;
+    let service = world.store.service();
+    let mut store = service.lock().await;
+    let key = MetadataKey::transition_batch(EXPERIMENT_ID, 0);
+    let bytes = store
+        .get_metadata(GetMetadataRequest { key: key.clone() })
+        .unwrap()
+        .value;
+    let mut batch = decode_batch(&bytes, EXPERIMENT_ID, 0).unwrap();
+    let retained = batch
+        .summary
+        .as_ref()
+        .unwrap()
+        .slots
+        .iter()
+        .find_map(|s| {
+            if let SealedSlot::Retained(r) = s {
+                Some(*r)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let row = store
+        .get_node(GetNodeRequest {
+            experiment_id: EXPERIMENT_ID.into(),
+            node_id: retained.node,
+        })
+        .unwrap()
+        .node;
+    let mut attrs = decode_node_attrs(&row.attrs).unwrap();
+    attrs.synth.created_by_burst = None;
+    store
+        .update_nodes(UpdateNodesRequest {
+            experiment_id: EXPERIMENT_ID.into(),
+            updates: vec![NodeUpdate {
+                node_id: retained.node,
+                status: None,
+                progress_score: None,
+                novelty_score: None,
+                visit_count_delta: 0,
+                expand_count_delta: 0,
+                touch_visited: false,
+                attrs: Some(encode_node_attrs(&attrs).unwrap()),
+            }],
+        })
+        .unwrap();
+    let exported = export_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap();
+    let edge = exported
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::Tree && e.to == Some(retained.node.get()))
+        .unwrap();
+    assert_eq!(
+        edge.label,
+        Some(LabelV1::Burst {
+            value: Hex32(*retained.burst.as_bytes())
+        })
+    );
+    // A sealed slot claims a committed leaf; silently omitting it loses a recorded transition.
+    batch.decisions = None;
+    batch.observations.clear();
+    batch.summary.as_mut().unwrap().slots = vec![SealedSlot::Retained(RetainedSlot {
+        node: NodeId::new(u64::MAX),
+        ..retained
+    })];
+    put(&mut store, key, postcard::to_allocvec(&batch).unwrap());
+    assert_eq!(
+        export_graph(&*store, EXPERIMENT_ID, &hash, None).unwrap_err(),
+        LoopAnalysisError::Malformed("conflicting tree origin".into())
+    );
+    // The pre-existing analyzer's partial-store tolerance remains independent of export provenance.
+    assert!(load_graph(&*store, EXPERIMENT_ID, &hash, None).is_ok());
+}

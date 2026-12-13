@@ -1,11 +1,8 @@
 #[path = "../../../crates/orch-server/tests/support/mod.rs"]
 mod support;
 use orch_server::{
-    experiment::ExperimentRunner,
-    graph_export::export_graph,
-    graph_schema::*,
-    loop_analysis::{analyze, load_graph},
-    report_json::LoopReportV1,
+    experiment::ExperimentRunner, graph_export::export_graph, graph_schema::*,
+    loop_analysis::load_graph, report_json::LoopReportV1,
 };
 use orch_simstate::{journal::JOURNAL_FILE, world::PersistentServices};
 use std::{
@@ -102,10 +99,7 @@ async fn quiesced_journal_export_analyze_and_rejections_are_nonmutating() {
         !input.observations.is_empty(),
         "fixture must exercise duplicate serialization"
     );
-    let expected = LoopReportV1::from_report(&graph, &analyze(&input))
-        .unwrap()
-        .bytes()
-        .unwrap();
+    let expected = LoopReportV1::from_graph(&graph).unwrap().bytes().unwrap();
     let r = run(&["analyze", out_s]);
     assert!(r.status.success());
     assert_eq!(r.stdout, expected);
@@ -213,4 +207,112 @@ fn trace_cli_bytes_failures_and_aliases() {
         .file_name()
         .to_string_lossy()
         .starts_with(".orch-graph")));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_arguments_have_sanitized_usage_errors() {
+    use std::os::unix::ffi::OsStringExt;
+    let result = Command::new(env!("CARGO_BIN_EXE_orch-graph"))
+        .arg(std::ffi::OsString::from_vec(
+            b"private-argument-\xff".to_vec(),
+        ))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr, b"orch-graph: invalid arguments\n");
+}
+
+#[test]
+fn help_requires_a_known_command() {
+    assert_eq!(run(&["improt-trace", "--help"]).status.code(), Some(2));
+    assert!(run(&["import-trace", "--help"]).status.success());
+}
+
+#[test]
+fn directory_only_output_spelling_preserves_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("rows");
+    let rows = dir.path().join("empty.rows");
+    fs::write(&out, b"old").unwrap();
+    fs::write(&rows, b"").unwrap();
+    for suffix in ["/.", "/"] {
+        let spelling = format!("{}{suffix}", out.display());
+        let result = run(&[
+            "import-trace",
+            "--rows",
+            rows.to_str().unwrap(),
+            "--out",
+            &spelling,
+        ]);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert_eq!(fs::read(&out).unwrap(), b"old");
+    }
+}
+
+#[test]
+fn usage_validation_precedes_filesystem_access() {
+    assert_eq!(
+        run(&[
+            "import-trace",
+            "--rows",
+            "absent-input",
+            "--out",
+            "absent-output-parent/graph.json",
+            "--hash",
+            "bogus"
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&[
+            "export",
+            "--state-dir",
+            "absent-store",
+            "--experiment",
+            "synthetic",
+            "--config-hash",
+            "zz",
+            "--out",
+            "absent-output-parent/graph.json"
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_filesystem_operands_are_supported() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rows = dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"rows-\xff.jsonl".to_vec()));
+    let graph = dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"graph-\xff.json".to_vec()));
+    fs::write(&rows, b"").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_orch-graph"))
+        .args(["import-trace", "--rows"])
+        .arg(rows)
+        .arg("--out")
+        .arg(&graph)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    let result = Command::new(env!("CARGO_BIN_EXE_orch-graph"))
+        .arg("analyze")
+        .arg(graph)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    assert!(serde_json::from_slice::<serde_json::Value>(&result.stdout).is_ok());
 }

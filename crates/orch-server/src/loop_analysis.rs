@@ -194,7 +194,7 @@ pub fn load_graph<S: SnapshotStoreClient>(
 pub(crate) struct StoreScan {
     pub input: GraphInput,
     pub rows: Vec<NodeMeta>,
-    pub origins: BTreeMap<NodeId, (u64, u32)>,
+    pub origins: BTreeMap<NodeId, (u64, u32, orch_clients::input_synth::BurstId)>,
     pub provenance_conflict: bool,
     pub duplicate_labels: BTreeMap<(u64, u32), orch_clients::input_synth::BurstId>,
 }
@@ -279,7 +279,8 @@ pub(crate) fn scan_store<S: SnapshotStoreClient>(
         let mut record_origin = |node: NodeId,
                                  hash: StateHash,
                                  burst: orch_clients::input_synth::BurstId,
-                                 job: u32|
+                                 job: u32,
+                                 sealed: bool|
          -> Result<(), LoopAnalysisError> {
             if let Some(row) = row_index.get(&node) {
                 let attrs = decode_node_attrs(&row.attrs)
@@ -296,11 +297,13 @@ pub(crate) fn scan_store<S: SnapshotStoreClient>(
                     return Ok(());
                 }
                 if origins
-                    .insert(node, (seq, job))
-                    .is_some_and(|old| old != (seq, job))
+                    .insert(node, (seq, job, burst))
+                    .is_some_and(|old| old != (seq, job, burst))
                 {
                     provenance_conflict = true;
                 }
+            } else if sealed {
+                provenance_conflict = true;
             }
             Ok(())
         };
@@ -308,7 +311,7 @@ pub(crate) fn scan_store<S: SnapshotStoreClient>(
             for (job, decision) in decisions.iter().enumerate() {
                 if let Some(d) = decision {
                     if let Some(node) = d.commit.node_id {
-                        record_origin(node, d.hash, d.burst, job as u32)?;
+                        record_origin(node, d.hash, d.burst, job as u32, false)?;
                     }
                     if batch.observations.contains_key(&(job as u32)) {
                         duplicate_labels.insert((seq, job as u32), d.burst);
@@ -319,7 +322,7 @@ pub(crate) fn scan_store<S: SnapshotStoreClient>(
         if let Some(summary) = &batch.summary {
             for (job, slot) in summary.slots.iter().enumerate() {
                 if let crate::transition_log::SealedSlot::Retained(r) = slot {
-                    record_origin(r.node, r.hash, r.burst, job as u32)?;
+                    record_origin(r.node, r.hash, r.burst, job as u32, true)?;
                 }
             }
         }

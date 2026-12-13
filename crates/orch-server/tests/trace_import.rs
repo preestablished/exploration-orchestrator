@@ -29,7 +29,7 @@ fn complete_trace_matrix_and_boundary_qualification() {
                 .iter()
                 .any(|h| h.0 == [*last; 32]));
         }
-        let dto = LoopReportV1::from_report(&g, &r).unwrap();
+        let dto = LoopReportV1::from_graph(&g).unwrap();
         let report: Value = serde_json::from_slice(&dto.bytes().unwrap()).unwrap();
         assert_eq!(
             report["interpretation"]["termination_reason"],
@@ -165,11 +165,15 @@ fn stay_report_goldens_pin_collapse_and_boundary_semantics() {
         let r = analyze(&graph.to_graph_input().unwrap());
         assert_eq!(r.cyclic_sccs.len(), usize::from(!collapse));
         assert_eq!(
-            LoopReportV1::from_report(&graph, &r)
-                .unwrap()
-                .bytes()
-                .unwrap(),
+            LoopReportV1::from_graph(&graph).unwrap().bytes().unwrap(),
             report_bytes
         );
     }
+}
+
+#[test]
+fn frame_rows_require_named_object_fields() {
+    let hash = "00".repeat(32);
+    let row = serde_json::to_vec(&serde_json::json!([0, hash, hash, hash, {}, {}])).unwrap();
+    assert!(import_trace(row.as_slice(), TraceHashBasis::ProjHash, false).is_err());
 }

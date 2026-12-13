@@ -217,19 +217,20 @@ impl Journal {
             Err(error) => return Err(error),
         };
         if result.1.truncated_bytes > 0 {
-            file.set_len(file.metadata()?.len() - result.1.truncated_bytes)?;
+            file.set_len(result.2)?;
             file.sync_data()?;
         }
-        Ok(result)
+        Ok((result.0, result.1))
     }
 
     /// Inspect the intact prefix without creating, repairing or writing a file.
     /// `truncated_bytes` is the number of trailing bytes a resume would remove.
     pub fn load_readonly(dir: &Path) -> std::io::Result<(Vec<JournalRecord>, LoadStats)> {
-        Self::scan(&File::open(dir.join(JOURNAL_FILE))?)
+        let (records, stats, _) = Self::scan(&File::open(dir.join(JOURNAL_FILE))?)?;
+        Ok((records, stats))
     }
 
-    fn scan(mut file: &File) -> std::io::Result<(Vec<JournalRecord>, LoadStats)> {
+    fn scan(mut file: &File) -> std::io::Result<(Vec<JournalRecord>, LoadStats, u64)> {
         let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid journal");
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -276,7 +277,7 @@ impl Journal {
             frames: records.len() as u64,
             truncated_bytes: (bytes.len() - offset) as u64,
         };
-        Ok((records, stats))
+        Ok((records, stats, offset as u64))
     }
 }
 
@@ -489,5 +490,55 @@ mod readonly_tests {
         std::fs::write(&path, &bytes).unwrap();
         assert!(Journal::load_readonly(dir.path()).is_err());
         assert_eq!(bytes, std::fs::read(&path).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod readonly_corruption_tests {
+    use super::*;
+    #[test]
+    fn inspection_reports_corruption_without_repair_or_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::create(dir.path()).unwrap();
+        j.append_op(
+            |op_id| JournalRecord::ReclaimSession { op_id },
+            RecordKind::Other,
+        );
+        j.append_op(
+            |op_id| JournalRecord::ReclaimSession { op_id },
+            RecordKind::Other,
+        );
+        drop(j);
+        let path = dir.path().join(JOURNAL_FILE);
+        let clean = std::fs::read(&path).unwrap();
+        let first = FRAME_HEADER_LEN + u32::from_le_bytes(clean[..4].try_into().unwrap()) as usize;
+        let second = first
+            + FRAME_HEADER_LEN
+            + u32::from_le_bytes(clean[first..first + 4].try_into().unwrap()) as usize;
+        for (offset, length) in [(first, false), (first, true), (second, true)] {
+            let mut corrupt = clean.clone();
+            if length {
+                corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            } else {
+                corrupt[offset + FRAME_HEADER_LEN] ^= 1;
+            }
+            std::fs::write(&path, &corrupt).unwrap();
+            assert_eq!(
+                Journal::load_readonly(dir.path()).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        }
+        let mut corrupt = clean.clone();
+        corrupt[second + FRAME_HEADER_LEN] ^= 1;
+        std::fs::write(&path, &corrupt).unwrap();
+        let (prefix, stats) = Journal::load_readonly(dir.path()).unwrap();
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(stats.truncated_bytes as usize, clean.len() - second);
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        Journal::load(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), clean[..second]);
+        Journal::load(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), clean[..second]);
     }
 }

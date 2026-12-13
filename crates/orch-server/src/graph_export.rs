@@ -42,9 +42,15 @@ pub fn export_graph<S: SnapshotStoreClient>(
                 from: parent.get(),
                 to: Some(row.node_id.get()),
                 state_hash: hash,
-                label: a.synth.created_by_burst.map(|b| LabelV1::Burst {
-                    value: Hex32(*b.burst.burst_id.as_bytes()),
-                }),
+                label: origin
+                    .map(|o| LabelV1::Burst {
+                        value: Hex32(*o.2.as_bytes()),
+                    })
+                    .or_else(|| {
+                        a.synth.created_by_burst.map(|b| LabelV1::Burst {
+                            value: Hex32(*b.burst.burst_id.as_bytes()),
+                        })
+                    }),
                 batch_seq: origin.map(|k| k.0),
                 job_idx: origin.map(|k| k.1),
                 saw_unresolved: false,
